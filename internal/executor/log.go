@@ -3,8 +3,11 @@ package executor
 import (
 	"bufio"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +31,7 @@ type Broadcaster struct {
 	maxTaskLogs    int
 	logDir         string
 	activeTaskID   string
-	activeTaskFile *os.File
+	activeTaskFile *taskLogWriter
 }
 
 // NewBroadcaster 创建日志广播器
@@ -63,14 +66,17 @@ func sanitizeTaskID(id string) string {
 	return res
 }
 
-// StartTaskSession 开启某个任务的专属执行日志会话，清空其旧日志并打开/覆盖文件
+// StartTaskSession 清空任务内存日志并创建独立会话文件，保留旧文件以隔离延迟 I/O。
 func (b *Broadcaster) StartTaskSession(taskID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if b.activeTaskFile != nil {
-		_ = b.activeTaskFile.Close()
+		old := b.activeTaskFile
 		b.activeTaskFile = nil
+		b.mu.Unlock()
+		old.Close()
+		b.mu.Lock()
 	}
 
 	b.activeTaskID = taskID
@@ -78,10 +84,10 @@ func (b *Broadcaster) StartTaskSession(taskID string) {
 
 	if b.logDir != "" {
 		_ = os.MkdirAll(b.logDir, 0755)
-		filename := filepath.Join(b.logDir, sanitizeTaskID(taskID)+".log")
-		f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		// 即使旧会话的 I/O 尚未返回，也不复用其日志文件。
+		f, err := os.CreateTemp(b.logDir, sanitizeTaskID(taskID)+".session-"+time.Now().UTC().Format("20060102T150405.000000000")+"-*.log")
 		if err == nil {
-			b.activeTaskFile = f
+			b.activeTaskFile = newTaskLogWriter(f)
 		}
 	}
 }
@@ -89,14 +95,17 @@ func (b *Broadcaster) StartTaskSession(taskID string) {
 // EndTaskSession 结束任务专属日志会话并冲刷关闭文件
 func (b *Broadcaster) EndTaskSession(taskID string) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if b.activeTaskFile != nil {
-		_ = b.activeTaskFile.Sync()
-		_ = b.activeTaskFile.Close()
-		b.activeTaskFile = nil
+	if b.activeTaskID != taskID {
+		b.mu.Unlock()
+		return
 	}
+	writer := b.activeTaskFile
+	b.activeTaskFile = nil
 	b.activeTaskID = ""
+	b.mu.Unlock()
+	if writer != nil {
+		writer.Close()
+	}
 }
 
 // Subscribe 注册一个订阅通道，并返回历史日志切片
@@ -152,6 +161,13 @@ func (b *Broadcaster) GetTaskHistory(taskID string) []LogEntry {
 		return []LogEntry{}
 	}
 	filename := filepath.Join(logDir, sanitizeTaskID(taskID)+".log")
+	// 按文件名中的会话创建时间选择最新日志，避免旧写入改变选择结果。
+	// 同时兼容旧版 task.log 文件。
+	sessions, _ := filepath.Glob(filepath.Join(logDir, sanitizeTaskID(taskID)+".session-*.log"))
+	if len(sessions) > 0 {
+		sort.Strings(sessions)
+		filename = sessions[len(sessions)-1]
+	}
 	f, err := os.Open(filename)
 	if err != nil {
 		return []LogEntry{}
@@ -208,7 +224,11 @@ func (b *Broadcaster) Broadcast(entry LogEntry) {
 		b.taskLogs[entry.TaskID] = tLogs
 
 		if b.activeTaskFile != nil && b.activeTaskID == entry.TaskID {
-			_, _ = fmt.Fprintf(b.activeTaskFile, "%s\t[%s]\t%s\n", entry.Timestamp, entry.Stream, entry.Message)
+			select {
+			case b.activeTaskFile.queue <- entry:
+			default:
+				b.activeTaskFile.dropped++
+			}
 		}
 	}
 
@@ -218,6 +238,133 @@ func (b *Broadcaster) Broadcast(entry LogEntry) {
 		case ch <- entry:
 		default:
 		}
+	}
+}
+
+// taskLogWriter 使用有界队列异步写盘，避免慢磁盘阻塞管道读取。
+// 会话生命周期与入队操作由 Broadcaster.mu 串行保护。
+type taskLogWriter struct {
+	queue     chan LogEntry
+	done      chan struct{}
+	dropped   int
+	file      io.WriteCloser
+	stop      chan struct{}
+	closeFile sync.Once
+}
+
+const retainedTaskSessions = 5
+
+var liveLogFiles = struct {
+	sync.Mutex
+	paths map[string]bool
+}{paths: make(map[string]bool)}
+
+func pruneTaskSessions(path string) {
+	name := filepath.Base(path)
+	i := strings.LastIndex(name, ".session-")
+	if i < 0 {
+		return
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(path), name[:i]+".session-*.log"))
+	if err != nil {
+		return
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(files)))
+	for index, file := range files {
+		if index < retainedTaskSessions {
+			continue
+		}
+		liveLogFiles.Lock()
+		live := liveLogFiles.paths[file]
+		liveLogFiles.Unlock()
+		// 会话路径不复用，已结束的路径不会重新成为活动会话。
+		if !live {
+			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+				log.Printf("task log cleanup failed: %v", err)
+			}
+		}
+	}
+}
+
+func newTaskLogWriter(f io.WriteCloser) *taskLogWriter {
+	w := &taskLogWriter{queue: make(chan LogEntry, 512), done: make(chan struct{}), file: f, stop: make(chan struct{})}
+	var path string
+	if file, ok := f.(*os.File); ok && strings.Contains(filepath.Base(file.Name()), ".session-") {
+		path = file.Name()
+		liveLogFiles.Lock()
+		liveLogFiles.paths[path] = true
+		liveLogFiles.Unlock()
+	}
+	go func() {
+		defer close(w.done)
+		defer func() {
+			if path != "" {
+				liveLogFiles.Lock()
+				delete(liveLogFiles.paths, path)
+				liveLogFiles.Unlock()
+				pruneTaskSessions(path)
+			}
+		}()
+		defer w.releaseFile()
+		buffer := bufio.NewWriterSize(f, 64*1024)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		var writeErr error
+		defer func() {
+			if writeErr != nil {
+				log.Printf("task log write failed: %v", writeErr)
+			}
+		}()
+		for {
+			select {
+			case <-w.stop:
+				return
+			default:
+			}
+			select {
+			case <-w.stop:
+				return
+			case entry, ok := <-w.queue:
+				if !ok {
+					if err := buffer.Flush(); err != nil {
+						writeErr = err
+					}
+					return
+				}
+				if writeErr == nil {
+					_, writeErr = fmt.Fprintf(buffer, "%s\t[%s]\t%s\n", entry.Timestamp, entry.Stream, entry.Message)
+				}
+			case <-ticker.C:
+				if writeErr == nil {
+					writeErr = buffer.Flush()
+				}
+			}
+		}
+	}()
+	return w
+}
+
+func (w *taskLogWriter) Close() {
+	w.closeWithTimeout(2 * time.Second)
+}
+
+func (w *taskLogWriter) releaseFile() {
+	w.closeFile.Do(func() { _ = w.file.Close() })
+}
+
+func (w *taskLogWriter) closeWithTimeout(timeout time.Duration) {
+	if w.dropped > 0 {
+		log.Printf("task log disk queue overflow: %d entries omitted from file", w.dropped)
+	}
+	close(w.queue)
+	select {
+	case <-w.done:
+	case <-time.After(timeout):
+		log.Print("task log drain timed out")
+		close(w.stop)
+		// 在后台关闭文件，避免底层关闭操作阻塞调用方。
+		// 即使设备延迟响应关闭，独立会话路径仍能隔离旧写入。
+		go w.releaseFile()
 	}
 }
 

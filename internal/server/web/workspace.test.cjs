@@ -494,3 +494,17 @@ test('duplicate ignores re-entrant clicks while a request is in flight', async (
   assert.equal(posts.length, 1, 'only one duplicate request despite re-entrant click');
   assert.deepEqual(JSON.parse(posts[0].options.body), { entry_id: 'e1', config_id: 'i1' });
 });
+
+test('live logs retain existing DOM rows when appending and evicting', () => {
+ function node() { return {childNodes:[], appendChild(child) { if(child.fragment) { for(const c of [...child.childNodes]) this.appendChild(c); return; } this.childNodes.push(child); child.parent=this; }, append(...children){children.forEach(c=>this.appendChild(c));}, replaceChildren(){this.childNodes=[];}, remove(){this.parent.childNodes.splice(this.parent.childNodes.indexOf(this),1);}, get firstChild(){return this.childNodes[0];},get lastChild(){return this.childNodes[this.childNodes.length-1];},scrollTop:0,scrollHeight:100}; }
+ const body=node();
+ const {context}=workspace(undefined,{window:{innerWidth:1000,addEventListener(){}},document:{createElement:node,createTextNode:()=>node(),createDocumentFragment:()=>Object.assign(node(),{fragment:true})}});
+ context.document.getElementById = id => id==='terminalBody'?body: {value:'',dataset:{},textContent:''};
+ vm.runInContext("logEntries=[{message:'a'},{message:'b'}]; renderWorkspaceLogs();",context);
+ const retained=body.childNodes[1];
+ vm.runInContext("logEntries.push({message:'c'}); renderWorkspaceLogs();",context);
+ assert.equal(body.childNodes[1],retained);
+ vm.runInContext("logEntries.shift(); renderWorkspaceLogs();",context);
+ assert.equal(body.childNodes[0],retained);
+ assert.equal(body.childNodes.length,2);
+});

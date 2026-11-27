@@ -500,17 +500,27 @@ function createLogRow(entry) {
   return row;
 }
 
+let renderedLogEntries = [];
 function renderWorkspaceLogs() {
   const body = document.getElementById('terminalBody');
   const mobile = window.innerWidth <= 760;
   const scroller = mobile ? document.querySelector('main') : body;
   const oldScroll = scroller.scrollTop;
-  body.replaceChildren();
   const entries = logScope ? scopedLogEntries : logEntries;
   const filtered = entries.filter(entryMatches);
   const fragment = document.createDocumentFragment();
-  filtered.forEach(entry => fragment.appendChild(createLogRow(entry)));
+  const offset = filtered.length ? renderedLogEntries.indexOf(filtered[0]) : -1;
+  let reused = offset < 0 ? 0 : Math.min(renderedLogEntries.length - offset, filtered.length);
+  if (offset < 0 || !filtered.slice(0, reused).every((entry, i) => entry === renderedLogEntries[offset + i])) {
+    body.replaceChildren();
+    reused = 0;
+  } else {
+    for (let i = 0; i < offset; i++) body.firstChild.remove();
+    while (body.childNodes.length > reused) body.lastChild.remove();
+  }
+  filtered.slice(reused).forEach(entry => fragment.appendChild(createLogRow(entry)));
   body.appendChild(fragment);
+  renderedLogEntries = filtered;
   if (!filtered.length) {
     const hint = document.createElement('div'); hint.className = 'empty-hint';
     hint.textContent = entries.length ? '没有匹配的日志' : '暂无日志，运行任务后将在这里显示。'; body.appendChild(hint);
@@ -535,7 +545,7 @@ let logRenderPending = false;
 function scheduleLogRender() {
   if (logRenderPending) return;
   logRenderPending = true;
-  requestAnimationFrame(() => { logRenderPending = false; renderWorkspaceLogs(); });
+  setTimeout(() => { logRenderPending = false; renderWorkspaceLogs(); }, 200);
 }
 
 async function selectTaskLogs(id = '') {
