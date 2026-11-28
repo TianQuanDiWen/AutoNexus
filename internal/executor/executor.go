@@ -47,7 +47,13 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 		Success: false,
 	}
 
-	r.broadcaster.StartTaskSession(task.ID)
+	if ctx.Err() != nil {
+		res.ErrorMsg = "任务已在启动前取消"
+		res.Duration = time.Since(startTime)
+		return res
+	}
+
+	r.broadcaster.StartTaskSessionWithOptions(task.ID, !task.SkipFileLog)
 	defer r.broadcaster.EndTaskSession(task.ID)
 
 	// 1. 提前剥离可执行文件路径与工作目录外层多余引号
@@ -84,18 +90,29 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 			cleanArgs[i] = arg
 		}
 	}
-	cmd := exec.Command(exePath, cleanArgs...)
+	cmd := exec.CommandContext(ctx, exePath, cleanArgs...)
+	// 取消检查与已建管道清理交给 cmd.Start() 处理；启动后的进程树终止仍由 JobObject 控制。
+	cmd.Cancel = nil
 	if workingDir != "" {
 		cmd.Dir = workingDir
 	} else {
 		cmd.Dir = filepath.Dir(exePath)
 	}
 
-	// 注入 Python 无缓冲与 UTF-8 编码环境变量，杜绝因管道块缓冲引起的假死检测误杀与编码报错
-	cmd.Env = append(os.Environ(),
-		"PYTHONUNBUFFERED=1",
-		"PYTHONIOENCODING=utf-8",
-	)
+	// 注入环境变量：若启用 MinimalEnv（受控任务）仅保留最小系统必需变量，避免泄露宿主敏感环境变量；
+	// 同时注入 Python 无缓冲与 UTF-8 编码环境变量，并叠加 ExtraEnv（例如将 APPDATA/TEMP 重定向到受控作业目录）。
+	cmd.Env = buildTaskEnv(task)
+
+	if task.RestrictedToken {
+		cleanupToken, err := procjob.ApplyRestrictedToken(cmd)
+		if err != nil {
+			res.ErrorMsg = fmt.Sprintf("创建受限执行令牌失败（已拒绝无降权启动）: %v", err)
+			r.broadcaster.EmitSystemLog(task.ID, res.ErrorMsg)
+			res.Duration = time.Since(startTime)
+			return res
+		}
+		defer cleanupToken()
+	}
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -115,8 +132,13 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 
 	// 3. 将子进程启动并立即加入内核作业对象
 	if err := procjob.StartInJob(job, cmd); err != nil {
-		res.ErrorMsg = fmt.Sprintf("启动子进程或绑定 JobObject 失败: %v", err)
-		r.broadcaster.EmitSystemLog(task.ID, res.ErrorMsg)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			res.ErrorMsg = "任务已在启动前取消"
+			r.broadcaster.EmitSystemLog(task.ID, "[中断] 收到取消信号，放弃启动子进程")
+		} else {
+			res.ErrorMsg = fmt.Sprintf("启动子进程或绑定 JobObject 失败: %v", err)
+			r.broadcaster.EmitSystemLog(task.ID, res.ErrorMsg)
+		}
 		res.Duration = time.Since(startTime)
 		return res
 	}
@@ -250,8 +272,8 @@ waitLoop:
 		}
 	}
 
-	// 6. 任务结束后的外部残留进程清理 (如游戏本体)
-	if len(task.GameProcessNames) > 0 {
+	// 6. 任务结束后的外部残留进程清理（按进程名清理仅用于普通宿主游戏任务；受限任务只通过 JobObject 清理自身进程树）
+	if len(task.GameProcessNames) > 0 && !task.RestrictedToken {
 		cleaned := KillProcessesByName(task.GameProcessNames)
 		if len(cleaned) > 0 {
 			res.CleanedUp = cleaned
@@ -289,4 +311,62 @@ func KillProcessesByName(processNames []string) []string {
 		}
 	}
 	return killed
+}
+
+func buildTaskEnv(task *config.TaskConfig) []string {
+	var base []string
+	if task.MinimalEnv {
+		allow := map[string]bool{
+			"SYSTEMROOT":            true,
+			"SYSTEMDRIVE":           true,
+			"WINDIR":                true,
+			"PATH":                  true,
+			"COMSPEC":               true,
+			"OS":                    true,
+			"PATHEXT":               true,
+			"PROCESSOR_ARCHITECTURE": true,
+			"NUMBER_OF_PROCESSORS":  true,
+		}
+		for _, kv := range os.Environ() {
+			k, _, ok := strings.Cut(kv, "=")
+			if ok && allow[strings.ToUpper(k)] {
+				base = append(base, kv)
+			}
+		}
+	} else {
+		base = os.Environ()
+	}
+
+	overrides := map[string]string{
+		"PYTHONUNBUFFERED": "1",
+		"PYTHONIOENCODING": "utf-8",
+	}
+	for k, v := range task.ExtraEnv {
+		overrides[k] = v
+	}
+
+	upperOverrides := make(map[string]bool, len(overrides))
+	for k := range overrides {
+		upperOverrides[strings.ToUpper(k)] = true
+	}
+
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if upperOverrides[strings.ToUpper(k)] {
+				continue
+			}
+		} else if _, exists := overrides[k]; exists {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
 }

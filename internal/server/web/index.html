@@ -605,13 +605,7 @@
       container.innerHTML = '<div style="color:var(--text-muted); padding:10px;">正在加载目录...</div>';
 
       try {
-        const res = await fetch('/api/v1/fs/browse?path=' + encodeURIComponent(path));
-        if (!res.ok) {
-          const err = await res.json();
-          container.innerHTML = `<div style="color:#f87171; padding:10px;">读取失败: ${err.error || res.statusText}</div>`;
-          return;
-        }
-        const data = await res.json();
+        const data = await requestAPI('/api/v1/fs/browse?path=' + encodeURIComponent(path));
         fbCurrentDir = data.current || '';
         fbParentDir = data.parent || '';
         document.getElementById('fbCurrentPath').value = fbCurrentDir || '请选择盘符';
@@ -659,7 +653,7 @@
           });
         }
       } catch (e) {
-        container.innerHTML = `<div style="color:#f87171; padding:10px;">网络错误: ${e}</div>`;
+        container.innerHTML = `<div style="color:#f87171; padding:10px;">读取失败: ${escapeHtml(e.message || String(e))}</div>`;
       }
     }
 

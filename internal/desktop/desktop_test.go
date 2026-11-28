@@ -5,6 +5,7 @@ package desktop
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -85,5 +86,24 @@ func TestTrayRegistrationRecovery(t *testing.T) {
 				t.Fatalf("operations=%v, want %v", calls, tc.operations)
 			}
 		})
+	}
+}
+
+func TestBuildSessionTokenInitScript(t *testing.T) {
+	if got := buildSessionTokenInitScript("http://127.0.0.1:18080", ""); got != "" {
+		t.Fatalf("expected empty script for empty token, got %q", got)
+	}
+	if got := buildSessionTokenInitScript("javascript:alert(1)", "tok"); got != "" {
+		t.Fatalf("expected empty script for non-http scheme, got %q", got)
+	}
+	script := buildSessionTokenInitScript("HTTP://127.0.0.1:18080/dashboard", "secret-tok")
+	for _, want := range []string{"window===window.top", "window.location.origin", `"http://127.0.0.1:18080"`, `"secret-tok"`} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected script %q to contain %s", script, want)
+		}
+	}
+	defaultPortScript := buildSessionTokenInitScript("http://127.0.0.1:80/", "secret-tok")
+	if !strings.Contains(defaultPortScript, `"http://127.0.0.1"`) {
+		t.Fatalf("expected default port 80 to be stripped, got %q", defaultPortScript)
 	}
 }

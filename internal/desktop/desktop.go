@@ -4,8 +4,12 @@ package desktop
 
 import (
 	"errors"
+	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -23,8 +27,9 @@ type Config struct {
 	Width       uint          // 初始宽度
 	Height      uint          // 初始高度
 	Debug       bool          // 是否启用开发者工具
-	Theme       string        // 界面主题: auto(跟随系统)/dark/light
-	OnStopQueue func()        // 托盘菜单“急停所有任务”回调
+	Theme        string        // 界面主题: auto(跟随系统)/dark/light
+	SessionToken string        // 进程内随机会话令牌，注入 WebView 内存用于本地认证
+	OnStopQueue  func()        // 托盘菜单“急停所有任务”回调
 	OnExit      func()        // 托盘菜单“彻底退出”回调
 }
 
@@ -421,7 +426,10 @@ func Run(cfg Config) error {
 		}
 	})
 
-	// 导航至本地 Web 服务
+	// 仅向配置的控制台源顶层页面注入进程内随机会话令牌（不落盘；HTTP 走 Authorization 头，WebSocket 握手通过查询参数传递）
+	if script := buildSessionTokenInitScript(cfg.URL, cfg.SessionToken); script != "" {
+		w.Init(script)
+	}
 	w.Navigate(cfg.URL)
 
 	// 运行 Windows UI 消息循环
@@ -435,6 +443,44 @@ func Run(cfg Config) error {
 	activeApp.Store(nil)
 
 	return nil
+}
+
+func consoleOrigin(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
+}
+
+func buildSessionTokenInitScript(rawURL, token string) string {
+	origin := consoleOrigin(rawURL)
+	if origin == "" || token == "" {
+		return ""
+	}
+	return fmt.Sprintf(
+		"(function(){if(window===window.top&&window.location&&String(window.location.origin).toLowerCase()===%q){window.__autonexusSessionToken=%q;}})();",
+		origin,
+		token,
+	)
 }
 
 // TerminateActiveApp 如果当前桌面窗口正在运行，外部请求终止

@@ -165,9 +165,10 @@ func run() error {
 		}()
 
 		dCfg := desktop.Config{
-			Title: "AutoNexus 自动化总控平台",
-			URL:   fmt.Sprintf("http://127.0.0.1:%d", port),
-			Theme: cfg.Theme,
+			Title:        "AutoNexus 自动化总控平台",
+			URL:          fmt.Sprintf("http://127.0.0.1:%d", port),
+			Theme:        cfg.Theme,
+			SessionToken: srv.SessionToken(),
 			// 托盘每次弹出菜单时实时读取配置：运行时切换局域网开关即刻反映到地址入口显隐
 			OnLANURL: func() string {
 				c := cfgMgr.Get()
@@ -198,7 +199,7 @@ func run() error {
 	}
 
 	fmt.Println("\n正在关闭 AutoNexus 服务...")
-	_ = eng.StopQueue()
+	eng.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

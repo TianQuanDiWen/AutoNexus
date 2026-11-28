@@ -403,7 +403,7 @@ func TestUpdateSettingsRollbackOnSaveFailure(t *testing.T) {
 	if err := mgr.UpdateAuthToken("new-pass-2"); err == nil {
 		t.Fatal("Expected error when config file is read-only")
 	}
-	if got := mgr.Get().AuthToken; got != "old-pass-1" {
+	if got := mgr.Get().AuthToken; !VerifyAuthToken(got, "old-pass-1") {
 		t.Fatalf("Expected auth token rollback to old-pass-1, got %q", got)
 	}
 
@@ -434,7 +434,7 @@ func TestUpdateSettingsRollbackOnSaveFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload failed: %v", err)
 	}
-	if got := reloaded.Get().AuthToken; got != "new-pass-2" {
-		t.Fatalf("Expected persisted token new-pass-2, got %q", got)
+	if got := reloaded.Get().AuthToken; !IsHashedAuthToken(got) || !VerifyAuthToken(got, "new-pass-2") {
+		t.Fatalf("Expected persisted hashed token for new-pass-2, got %q", got)
 	}
 }

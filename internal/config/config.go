@@ -33,6 +33,12 @@ type TaskConfig struct {
 	MAAConfigID         string            `json:"maa_config_id,omitempty"`      // 用户选中的 MAA 执行配置预设 ID
 	MAAConfigName       string            `json:"maa_config_name,omitempty"`    // 用户选中的 MAA 执行配置预设名称
 	MaaEntryAliases     map[string]string `json:"maa_entry_aliases,omitempty"`  // MXU 任务条目显示名映射 (entry_id -> 显示名)；只存 AutoNexus 自身配置，绝不写第三方文件
+
+	// 运行时注入字段（仅用于受控临时任务，绝不落盘）
+	RestrictedToken bool              `json:"-"`
+	MinimalEnv      bool              `json:"-"`
+	ExtraEnv        map[string]string `json:"-"`
+	SkipFileLog     bool              `json:"-"`
 }
 
 // Config 全局服务配置
@@ -116,7 +122,21 @@ func (m *Manager) loadOrCreate() error {
 			t.RefreshTime = "04:00"
 		}
 	}
+
+	migrated := false
+	if cfg.AuthToken != "" && !IsHashedAuthToken(cfg.AuthToken) {
+		hashed, err := HashAuthToken(cfg.AuthToken)
+		if err != nil {
+			return fmt.Errorf("hash legacy auth token error: %w", err)
+		}
+		cfg.AuthToken = hashed
+		migrated = true
+	}
+
 	m.cfg = &cfg
+	if migrated {
+		return m.saveLocked()
+	}
 	return nil
 }
 
@@ -173,13 +193,22 @@ func (m *Manager) UpdateSchedule(enabled bool, scheduleTime string) error {
 	return m.saveLocked()
 }
 
-// UpdateAuthToken 更新访问密码并落盘，传空串表示清除密码 (免密访问)
+// UpdateAuthToken 更新访问密码并落盘，传空串表示清除密码 (免密访问)；非空密码始终存储为 PBKDF2 哈希。
 func (m *Manager) UpdateAuthToken(token string) error {
+	stored := token
+	if stored != "" {
+		hashed, err := HashAuthToken(stored)
+		if err != nil {
+			return err
+		}
+		stored = hashed
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	previous := m.cfg.AuthToken
-	m.cfg.AuthToken = token
+	m.cfg.AuthToken = stored
 	if err := m.saveLocked(); err != nil {
 		// 落盘失败必须回滚内存状态，避免内存与文件不一致导致鉴权判断漂移
 		m.cfg.AuthToken = previous

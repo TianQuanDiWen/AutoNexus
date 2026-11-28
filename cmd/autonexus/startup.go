@@ -41,8 +41,31 @@ func isAutoNexusService(client *http.Client, baseURL string) bool {
 	if err != nil || !hasAutoNexusTitle(root) {
 		return false
 	}
-	status, err := getStartupProbe(client, strings.TrimRight(baseURL, "/")+"/api/v1/status")
-	return err == nil && validAutoNexusStatus(status)
+	return probeStatusEndpoint(client, strings.TrimRight(baseURL, "/")+"/api/v1/status")
+}
+
+func probeStatusEndpoint(client *http.Client, url string) bool {
+	request, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	// No cookies, auth token, or user-provided headers are sent during identity checks.
+	response, err := client.Do(request)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized {
+		return strings.EqualFold(strings.TrimSpace(response.Header.Get("WWW-Authenticate")), `Bearer realm="autonexus"`)
+	}
+	if response.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return false
+	}
+	return validAutoNexusStatus(body)
 }
 
 func getStartupProbe(client *http.Client, url string) ([]byte, error) {

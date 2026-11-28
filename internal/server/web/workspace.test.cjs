@@ -508,3 +508,39 @@ test('live logs retain existing DOM rows when appending and evicting', () => {
  assert.equal(body.childNodes[0],retained);
  assert.equal(body.childNodes.length,2);
 });
+
+test('getAuthToken prefers in-memory desktop session token over localStorage', () => {
+  const store = new Map([['autonexus_token', 'stored-pass']]);
+  const { context } = workspace(undefined, {
+    window: { __autonexusSessionToken: 'mem-session-token', addEventListener() {} },
+    localStorage: { getItem: k => store.get(k) || null, setItem(k, v) { store.set(k, v); } },
+  });
+  assert.equal(context.getAuthToken(), 'mem-session-token');
+  context.window.__autonexusSessionToken = '';
+  assert.equal(context.getAuthToken(), 'stored-pass');
+});
+
+test('updateAuthToken skips localStorage plaintext cache in desktop session and caches in browser', async () => {
+  const store = new Map([['autonexus_token', 'stale-pass']]);
+  const storage = {
+    getItem: k => store.get(k) || null,
+    setItem(k, v) { store.set(k, v); },
+    removeItem(k) { store.delete(k); },
+  };
+  const { context, elements } = workspace(
+    async () => ({ ok: true, status: 200, async json() { return { state: 'IDLE' }; } }),
+    {
+      window: { __autonexusSessionToken: 'mem-session-token', addEventListener() {} },
+      localStorage: storage,
+    }
+  );
+  const input = elements.get('inpAuthToken') || { value: '', disabled: false };
+  context.document.getElementById('inpAuthToken').value = 'new-pass-1';
+  await context.updateAuthToken();
+  assert.equal(store.has('autonexus_token'), false, 'desktop session must not cache plaintext password');
+
+  context.document.getElementById('inpAuthToken').value = 'browser-pass-2';
+  context.window.__autonexusSessionToken = '';
+  await context.updateAuthToken();
+  assert.equal(store.get('autonexus_token'), 'browser-pass-2', 'browser session keeps localStorage cache');
+});

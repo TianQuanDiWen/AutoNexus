@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"autonexus/internal/config"
 	"autonexus/internal/engine"
@@ -33,6 +35,9 @@ func setupTestServer(t *testing.T) (*Server, *config.Manager, *engine.Engine) {
 	runner := executor.NewRunner(broadcaster)
 	eng := engine.NewEngine(cfgMgr, runner, broadcaster)
 	srv := NewServer(cfgMgr, eng, broadcaster)
+	t.Cleanup(func() {
+		eng.Close()
+	})
 
 	return srv, cfgMgr, eng
 }
@@ -54,7 +59,7 @@ func TestServerAccessControl(t *testing.T) {
 		t.Fatalf("Expected 200 with LAN on and no password, got %d", recOpen.Code)
 	}
 
-	// 2. 设置访问密码后：外部请求无凭据 -> 401
+	// 2. 设置访问密码后：外部请求无凭据 -> 401，且配置中存储的是 PBKDF2 哈希而非明文
 	password := "secret-pass-1"
 	body, _ := json.Marshal(map[string]string{"token": password})
 	recSet := httptest.NewRecorder()
@@ -62,8 +67,9 @@ func TestServerAccessControl(t *testing.T) {
 	if recSet.Code != http.StatusOK {
 		t.Fatalf("Expected 200 on password set, got %d: %s", recSet.Code, recSet.Body.String())
 	}
-	if cfgMgr.Get().AuthToken != password {
-		t.Fatal("Expected password to be persisted")
+	storedHash := cfgMgr.Get().AuthToken
+	if !config.IsHashedAuthToken(storedHash) || !config.VerifyAuthToken(storedHash, password) {
+		t.Fatalf("Expected PBKDF2 hashed password to be persisted and verify, got %q", storedHash)
 	}
 
 	recNoAuth := httptest.NewRecorder()
@@ -91,34 +97,53 @@ func TestServerAccessControl(t *testing.T) {
 		t.Fatalf("Expected 200 with valid query password, got %d", recQuery.Code)
 	}
 
-	// 5. 本机回环请求始终免密放行 (桌面窗口场景；httptest 默认 Host 为 example.com，需显式指定回环 Host)
+	// 5. 设密码后回环不再免密：无凭据访问 127.0.0.1 / localhost 一律 -> 401
 	recLocal := httptest.NewRecorder()
 	reqLocal := httptest.NewRequest("GET", "/api/v1/status", nil)
 	reqLocal.RemoteAddr = "127.0.0.1:54321"
 	reqLocal.Host = "127.0.0.1:18080"
 	srv.Handler().ServeHTTP(recLocal, reqLocal)
-	if recLocal.Code != http.StatusOK {
-		t.Fatalf("Expected 200 for loopback request without password, got %d", recLocal.Code)
+	if recLocal.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for loopback request without credentials after password set, got %d", recLocal.Code)
 	}
 
-	// 5b. DNS rebinding 封堵：来源是回环但 Host 是外部域名 (恶意网页把域名解析到 127.0.0.1)，不得享受免密豁免
-	recRebind := httptest.NewRecorder()
-	reqRebind := httptest.NewRequest("GET", "/api/v1/status", nil)
-	reqRebind.RemoteAddr = "127.0.0.1:54321"
-	reqRebind.Host = "evil.example.com:18080"
-	srv.Handler().ServeHTTP(recRebind, reqRebind)
-	if recRebind.Code != http.StatusUnauthorized {
-		t.Fatalf("Expected 401 for loopback request with external Host (rebinding), got %d", recRebind.Code)
-	}
-
-	// 5c. Host 为 localhost (手动输入访问的习惯场景) 仍享受回环豁免
 	recLocalhost := httptest.NewRecorder()
 	reqLocalhost := httptest.NewRequest("GET", "/api/v1/status", nil)
 	reqLocalhost.RemoteAddr = "127.0.0.1:54321"
 	reqLocalhost.Host = "localhost:18080"
 	srv.Handler().ServeHTTP(recLocalhost, reqLocalhost)
-	if recLocalhost.Code != http.StatusOK {
-		t.Fatalf("Expected 200 for loopback request with localhost Host, got %d", recLocalhost.Code)
+	if recLocalhost.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for localhost request without credentials after password set, got %d", recLocalhost.Code)
+	}
+
+	// 5a. 回环携带内存会话令牌 (桌面 WebView2 场景) -> 200
+	recSession := httptest.NewRecorder()
+	reqSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
+	reqSession.RemoteAddr = "127.0.0.1:54321"
+	reqSession.Host = "127.0.0.1:18080"
+	srv.Handler().ServeHTTP(recSession, reqSession)
+	if recSession.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for loopback request with desktop session token, got %d", recSession.Code)
+	}
+
+	// 5b. 非回环携带会话令牌不得放行 -> 401
+	recExtSession := httptest.NewRecorder()
+	reqExtSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
+	reqExtSession.RemoteAddr = "192.168.3.50:54321"
+	reqExtSession.Host = "192.168.3.9:18080"
+	srv.Handler().ServeHTTP(recExtSession, reqExtSession)
+	if recExtSession.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for non-loopback request using session token, got %d", recExtSession.Code)
+	}
+
+	// 5c. DNS rebinding 封堵：来源是回环但 Host 是外部域名，即使携带会话令牌也不得放行 -> 401
+	recRebind := httptest.NewRecorder()
+	reqRebind := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
+	reqRebind.RemoteAddr = "127.0.0.1:54321"
+	reqRebind.Host = "evil.example.com:18080"
+	srv.Handler().ServeHTTP(recRebind, reqRebind)
+	if recRebind.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for loopback request with external Host (rebinding), got %d", recRebind.Code)
 	}
 
 	// 6. 清除密码后回到免密访问 (改密码请求本身也需要携带当前有效密码)
@@ -251,14 +276,35 @@ func TestServerLANDisabled(t *testing.T) {
 		t.Fatalf("Expected 403 for external request with LAN disabled, got %d", recExt.Code)
 	}
 
-	// 本机回环不受开关影响
+	// 本机回环未设密码时不受开关影响
 	recLocal := httptest.NewRecorder()
 	reqLocal := httptest.NewRequest("GET", "/api/v1/status", nil)
 	reqLocal.RemoteAddr = "[::1]:54321"
 	reqLocal.Host = "localhost:18080"
 	srv.Handler().ServeHTTP(recLocal, reqLocal)
 	if recLocal.Code != http.StatusOK {
-		t.Fatalf("Expected 200 for loopback request with LAN disabled, got %d", recLocal.Code)
+		t.Fatalf("Expected 200 for loopback request with LAN disabled and no password, got %d", recLocal.Code)
+	}
+
+	// 设置密码后，即便局域网关闭，回环仍必须携带密码或会话令牌
+	if err := cfgMgr.UpdateAuthToken("local-pass-1"); err != nil {
+		t.Fatalf("UpdateAuthToken failed: %v", err)
+	}
+	recLocalNoAuth := httptest.NewRecorder()
+	reqLocalNoAuth := httptest.NewRequest("GET", "/api/v1/status", nil)
+	reqLocalNoAuth.RemoteAddr = "[::1]:54321"
+	reqLocalNoAuth.Host = "localhost:18080"
+	srv.Handler().ServeHTTP(recLocalNoAuth, reqLocalNoAuth)
+	if recLocalNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for loopback request without credentials after password set, got %d", recLocalNoAuth.Code)
+	}
+	recLocalSession := httptest.NewRecorder()
+	reqLocalSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
+	reqLocalSession.RemoteAddr = "[::1]:54321"
+	reqLocalSession.Host = "localhost:18080"
+	srv.Handler().ServeHTTP(recLocalSession, reqLocalSession)
+	if recLocalSession.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for loopback request with session token when LAN disabled, got %d", recLocalSession.Code)
 	}
 }
 
@@ -283,8 +329,8 @@ func TestServerAuthTokenUpdate(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("Expected 200 on token update, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if cfgMgr.Get().AuthToken != firstPass {
-		t.Fatal("Expected auth token to be persisted after update")
+	if !config.IsHashedAuthToken(cfgMgr.Get().AuthToken) || !config.VerifyAuthToken(cfgMgr.Get().AuthToken, firstPass) {
+		t.Fatal("Expected hashed auth token to be persisted after update")
 	}
 
 	// 3. 更换为新密码 (需携带当前有效密码)：旧密码立即失效
@@ -304,6 +350,36 @@ func TestServerAuthTokenUpdate(t *testing.T) {
 	srv.Handler().ServeHTTP(recNew, authedRequest("GET", "/api/v1/status", nil, newPass))
 	if recNew.Code != http.StatusOK {
 		t.Fatalf("Expected 200 with new password, got %d", recNew.Code)
+	}
+}
+
+func TestServerMissingCredentialsBypassAuthThrottle(t *testing.T) {
+	srv, cfgMgr, _ := setupTestServer(t)
+	if err := cfgMgr.UpdateAuthToken("secret-pass-1"); err != nil {
+		t.Fatal(err)
+	}
+	srv.authMu.Lock()
+	srv.authFails = 5
+	srv.authMu.Unlock()
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/status", nil))
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for missing credentials, got %d", rec.Code)
+	}
+	if !strings.EqualFold(rec.Header().Get("WWW-Authenticate"), `Bearer realm="autonexus"`) {
+		t.Fatalf("Expected WWW-Authenticate header, got %q", rec.Header().Get("WWW-Authenticate"))
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("Expected missing credentials 401 without throttle delay, took %v", elapsed)
+	}
+	srv.authMu.Lock()
+	fails := srv.authFails
+	srv.authMu.Unlock()
+	if fails != 5 {
+		t.Fatalf("Expected authFails to remain 5 when credentials missing, got %d", fails)
 	}
 }
 

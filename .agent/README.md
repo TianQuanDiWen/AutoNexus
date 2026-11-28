@@ -154,6 +154,9 @@ type TaskConfig struct {
 - 任务 PUT 使用整体更新语义，`working_dir: ""` 表示明确清空；MAA PI 与 MFAA 输入项优先更新既有 `values[inputKey]`，若只有 `value` 则更新该字段，并保留对象中的其他配置字段。
 - 未保存修改和删除任务使用页面内异步确认面板，避免浏览器原生阻塞对话框。前端错误反馈、取消/确认和保存关闭回归可通过 `node --test internal/server/web/workspace.test.cjs` 运行；资源打包由 `TestEmbeddedWorkspaceAssets` 验证。
 - 通用设置接口须在全部参数校验通过后调用 `Manager.UpdateSettings`，同一锁内更新局域网开关与主题并一次落盘，写入失败恢复内存值，禁止先保存局域网开关再校验主题。文件浏览器列表的文字、背景、边框和悬停色均使用主题变量，避免浅色模式下继承深色文字却保留固定深色背景。
+- 访问密码（`auth_token`）使用标准库 `crypto/pbkdf2`（`pbkdf2-sha256` + 随机盐）哈希存储，读取旧版明文配置时自动迁移。设密码后所有请求（含 `127.0.0.1`/`localhost` 回环）均须携带有效凭据，桌面 WebView2 通过向控制台源顶层页面注入进程内存随机会话令牌（`window.__autonexusSessionToken`）自动认证；局域网来源不得使用内存会话令牌，双开身份探测接受 `401` + `WWW-Authenticate: Bearer realm="autonexus"`。
+- 每日自动调度到点若引擎正忙，按固定间隔持续重试（默认每 30 秒，最长 6 小时），直至引擎空闲补拉队列或超时放弃，避免整天日常任务被静默跳过。
+- 预留底座原语（当前版本尚未接入远程控制面）：`internal/procjob` 提供受限令牌派生（禁用 Administrators + Medium `S-1-16-8192` + `WRITE_RESTRICTED`，`DETACHED_PROCESS`，跳过宿主按进程名清理），`internal/winsec` 提供跨级重解析点校验与 Windows 目录句柄锁定，`engine.Engine.RunTransient` 提供独占临时任务执行槽，`executor.Broadcaster.StartTaskMirror` 提供有界旁路日志镜像。
 - MAA/MXU 预设 ID 可能在重新编译或重建后变化。调度启动时优先使用仍有效的原 ID；失效后按原保存名称唯一匹配；仍无唯一名称匹配且仅有一个现存预设时可自动迁移；存在多个候选且无法唯一判定时停止并报错。迁移只原子更新 AutoNexus 任务的 MAA 绑定 ID/name 字段，并写日志。`maa.EnsureActiveProfile` 保持严格 ID 校验语义，恢复由新的解析入口承担。
 
 在执行修改后，务必在项目根目录下通过终端进行闭环回归验证：

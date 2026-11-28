@@ -27,9 +27,21 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// ---- 访问密码：本机回环请求服务端免密放行；其他设备首次输入后缓存到 localStorage，之后自动携带 ----
+// ---- 访问密码：桌面 WebView 经进程内存会话令牌认证；浏览器首次输入密码后缓存到 localStorage ----
 const TOKEN_KEY = 'autonexus_token';
+function isDesktopSession() {
+  try {
+    return typeof window !== 'undefined' && !!window.__autonexusSessionToken;
+  } catch (e) {
+    return false;
+  }
+}
 function getAuthToken() {
+  try {
+    if (typeof window !== 'undefined' && window.__autonexusSessionToken) {
+      return window.__autonexusSessionToken;
+    }
+  } catch (e) {}
   try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
 }
 
@@ -610,8 +622,11 @@ async function updateAuthToken() {
   input.disabled = true;
   try {
     await requestAPI('/api/v1/auth/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
-    // 本机立即切换到新密码，避免下一次请求 401
-    try { localStorage.setItem(TOKEN_KEY, token); } catch (e) {}
+    // 桌面端始终使用内存会话令牌，改密后不写入 localStorage；普通浏览器即时切换到新密码以避免 401
+    try {
+      if (isDesktopSession()) localStorage.removeItem(TOKEN_KEY);
+      else localStorage.setItem(TOKEN_KEY, token);
+    } catch (e) {}
     input.value = '';
     notifyUser('访问密码已更新，其他设备需重新验证');
     await fetchStatus();

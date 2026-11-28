@@ -1,8 +1,10 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,25 +37,34 @@ var appIconSVG []byte
 
 // Server HTTP 与 WebSocket Web 服务
 type Server struct {
-	configMgr   *config.Manager
-	engine      *engine.Engine
-	broadcaster *executor.Broadcaster
-	mux         *http.ServeMux
-	authMu      sync.Mutex
-	authFails   int // 连续认证失败次数（访问密码可能为弱口令，用于拖慢爆破）
+	configMgr    *config.Manager
+	engine       *engine.Engine
+	broadcaster  *executor.Broadcaster
+	mux          *http.ServeMux
+	sessionToken string // 桌面 WebView2 进程内随机会话令牌，不落盘
+	authMu       sync.Mutex
+	authFails    int // 连续认证失败次数（访问密码可能为弱口令，用于拖慢爆破）
 }
 
 // NewServer 创建 Web 服务实例并挂载路由
 func NewServer(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcaster) *Server {
+	tokenBytes := make([]byte, 32)
+	_, _ = rand.Read(tokenBytes)
 	s := &Server{
-		configMgr:   cfgMgr,
-		engine:      eng,
-		broadcaster: b,
-		mux:         http.NewServeMux(),
+		configMgr:    cfgMgr,
+		engine:       eng,
+		broadcaster:  b,
+		mux:          http.NewServeMux(),
+		sessionToken: hex.EncodeToString(tokenBytes),
 	}
 
 	s.setupRoutes()
 	return s
+}
+
+// SessionToken 返回当前服务实例的内存随机会话令牌（供嵌入式桌面窗口自动认证）。
+func (s *Server) SessionToken() string {
+	return s.sessionToken
 }
 
 // Handler 返回 HTTP 处理器（外层包裹局域网访问令牌校验）
@@ -67,33 +78,42 @@ func isPublicPath(p string) bool {
 }
 
 // withAuthToken 访问控制中间件，判定顺序：
-//  0. 状态变更请求先过同源校验 (在回环豁免之前) —— 本机浏览器里的恶意网页向 127.0.0.1
-//     发 no-cors POST 恰好满足「回环来源+回环 Host」，若不过此关可免密改配置/创建任务；
-//  1. 本机请求 (127.0.0.1/::1) 永远放行 —— 桌面窗口与宿主机浏览器是物理可控的可信位置；
-//  2. 局域网开关关闭时拒绝一切外部访问；
+//  0. 状态变更请求先过同源校验 (在回环鉴权之前) —— 本机浏览器里的恶意网页向 127.0.0.1
+//     发 no-cors POST 恰好满足「回环来源+回环 Host」，若不过此关可跨站改配置；
+//  1. 局域网开关关闭时拒绝非本机回环请求；
+//  2. 静态页面壳不含敏感数据，直接放行以承载登录框；
 //  3. 未设置访问密码时开放 (设置界面会红字提醒风险)；
-//  4. 已设密码时校验 Bearer 头 / token 查询参数 (浏览器 WebSocket 无法自定义请求头)。
+//  4. 已设密码时，所有请求 (含本机回环) 均须校验凭据：
+//     - 回环请求可接受内存随机会话令牌 (仅桌面 WebView2 持有，与同机低权账户隔离)；
+//     - 或校验 PBKDF2 访问密码 (Bearer 头 / token 查询参数)。
 func (s *Server) withAuthToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !sameOriginRequest(r) {
 			s.writeError(w, http.StatusForbidden, "跨站请求被拒绝")
 			return
 		}
-		if isLoopbackRequest(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
+		isLoopback := isLoopbackRequest(r)
 		cfg := s.configMgr.Get()
-		if !cfg.LANEnabled {
+		if !isLoopback && !cfg.LANEnabled {
 			s.writeError(w, http.StatusForbidden, "局域网访问已关闭，请在电脑端控制台的设置中开启")
 			return
 		}
-		if cfg.AuthToken == "" || isPublicPath(r.URL.Path) {
+		if isPublicPath(r.URL.Path) || cfg.AuthToken == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// 访问密码可能为用户自设的弱口令：使用常量时间比较消除时序侧信道
-		if subtle.ConstantTimeCompare([]byte(requestToken(r)), []byte(cfg.AuthToken)) == 1 {
+		candidate := requestToken(r)
+		if candidate == "" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="autonexus"`)
+			s.writeError(w, http.StatusUnauthorized, "访问密码错误或缺失，请在打开的页面中输入访问密码")
+			return
+		}
+		if isLoopback && s.sessionToken != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(s.sessionToken)) == 1 {
+			s.recordAuthResult(true)
+			next.ServeHTTP(w, r)
+			return
+		}
+		if config.VerifyAuthToken(cfg.AuthToken, candidate) {
 			s.recordAuthResult(true)
 			next.ServeHTTP(w, r)
 			return

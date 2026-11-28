@@ -302,3 +302,83 @@ func TestSessionRetentionProtectsLiveFiles(t *testing.T) {
 		t.Fatal("released old file retained")
 	}
 }
+
+func TestRunnerSkipsPreCancelledContext(t *testing.T) {
+	b := NewBroadcaster(10)
+	runner := NewRunner(b)
+	marker := filepath.Join(t.TempDir(), "should_not_exist.txt")
+	task := &config.TaskConfig{
+		ID:          "precancel",
+		Name:        "PreCancelled",
+		SkipFileLog: true,
+		Executable:  "cmd.exe",
+		Args:        []string{"/c", "echo ran > " + marker},
+	}
+	if runtime.GOOS != "windows" {
+		task.Executable = "sh"
+		task.Args = []string{"-c", "touch " + marker}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := runner.Run(ctx, task)
+	if res.Success || !strings.Contains(res.ErrorMsg, "取消") {
+		t.Fatalf("expected pre-cancelled error, got %+v", res)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("pre-cancelled context still started child process")
+	}
+}
+
+func TestTaskMirrorEnforcesExactMaxBytesLimit(t *testing.T) {
+	b := NewBroadcaster(20)
+	mirrorPath := filepath.Join(t.TempDir(), "mirror.log")
+	f, err := os.Create(mirrorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 每条日志约 73 字节；210 字节上限可容纳 2 条 (146B) + 截断提示 (~50B)，第 3 条触发截断。
+	const limit = 210
+	finish := b.StartTaskMirror("mirror-1", f, limit, time.Second)
+	for i := 0; i < 10; i++ {
+		b.Broadcast(LogEntry{
+			Timestamp: "12:00:00.000",
+			TaskID:    "mirror-1",
+			Stream:    "stdout",
+			Message:   strings.Repeat("a", 50),
+		})
+	}
+	_ = finish()
+
+	data, err := os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > limit {
+		t.Fatalf("mirror log exceeded limit %d bytes: got %d bytes", limit, len(data))
+	}
+	text := string(data)
+	if strings.Contains(text, "[REMOTE]") || strings.Contains(text, "stdout.log") || strings.Contains(text, "10 MiB") {
+		t.Fatalf("unexpected legacy truncation text in %q", text)
+	}
+	if !strings.Contains(text, "210 字节上限") {
+		t.Fatalf("expected actual limit notice in %q", text)
+	}
+
+	// 上限极小时即使提示本身超出余量，也不得突破 maxBytes。
+	smallPath := filepath.Join(t.TempDir(), "small.log")
+	sf, err := os.Create(smallPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const smallLimit = 10
+	finishSmall := b.StartTaskMirror("mirror-small", sf, smallLimit, time.Second)
+	b.Broadcast(LogEntry{Timestamp: "12:00:00.000", TaskID: "mirror-small", Stream: "stdout", Message: "too-long"})
+	_ = finishSmall()
+	smallData, err := os.ReadFile(smallPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(smallData) > smallLimit {
+		t.Fatalf("small mirror exceeded limit %d bytes: got %d", smallLimit, len(smallData))
+	}
+}
