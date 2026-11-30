@@ -18,6 +18,8 @@ config.json
 
 # Logs
 *.log
+/logs/mcp-audit.jsonl
+/logs/mcp-audit.jsonl.*
 
 # IDE & Editor folders
 .idea/

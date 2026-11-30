@@ -295,7 +295,7 @@ func TestTriggerScheduledQueueStopsOnDeadlineOrClose(t *testing.T) {
 	}
 }
 
-func TestEngineRunTransientAndCancelIfCurrent(t *testing.T) {
+func TestEngineRunTransientAndCancelByID(t *testing.T) {
 	cfgMgr, err := config.NewManager(filepath.Join(t.TempDir(), "config.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -305,11 +305,11 @@ func TestEngineRunTransientAndCancelIfCurrent(t *testing.T) {
 	eng := NewEngine(cfgMgr, r, b)
 	defer eng.Close()
 
-	execName, argsOK, argsSleep := "sh", []string{"-c", "echo transient"}, []string{"-c", "sleep 5"}
+	execName, argsOK, argsSleep := "sh", []string{"-c", "echo transient"}, []string{"-c", "exec sleep 30"}
 	if runtime.GOOS == "windows" {
 		execName = "cmd.exe"
 		argsOK = []string{"/c", "echo transient"}
-		argsSleep = []string{"/c", "ping -n 6 127.0.0.1 >nul"}
+		argsSleep = []string{"/c", "ping -n 31 127.0.0.1 >nul"}
 	}
 
 	// 1. RunTransient executes and invokes onDone without mutating config tasks.
@@ -333,13 +333,16 @@ func TestEngineRunTransientAndCancelIfCurrent(t *testing.T) {
 		t.Fatalf("RunTransient must not persist into config tasks")
 	}
 
-	// 2. CancelIfCurrent only cancels matching task ID and refuses busy concurrent RunTransient.
+	if err := cfgMgr.AddTask(&config.TaskConfig{ID: "scheduled", Executable: execName, Args: argsSleep, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RunSingleTask("scheduled"); err != nil {
+		t.Fatal(err)
+	}
+
 	cancelDone := make(chan *executor.TaskResult, 1)
 	err = eng.RunTransient(&config.TaskConfig{
-		ID:         "job_transient_2",
-		Name:       "Transient 2",
-		Executable: execName,
-		Args:       argsSleep,
+		ID: "job_transient_2", Executable: execName, Args: argsSleep,
 	}, func(res *executor.TaskResult) {
 		cancelDone <- res
 	})
@@ -347,26 +350,34 @@ func TestEngineRunTransientAndCancelIfCurrent(t *testing.T) {
 		t.Fatalf("RunTransient 2 failed: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for eng.GetStatus().State != StateRunning && time.Now().Before(deadline) {
-		time.Sleep(15 * time.Millisecond)
+	if err := eng.RunTransient(&config.TaskConfig{ID: "job_transient_3", Executable: execName, Args: argsOK},
+		func(res *executor.TaskResult) { doneCh <- res }); err != nil {
+		t.Fatalf("parallel RunTransient failed: %v", err)
 	}
-
-	if err := eng.RunTransient(&config.TaskConfig{ID: "job_transient_3", Executable: execName, Args: argsOK}, nil); err == nil {
-		t.Fatal("expected busy error for concurrent RunTransient")
+	select {
+	case result := <-doneCh:
+		if !result.Success {
+			t.Fatalf("expected parallel transient task to succeed, got %+v", result)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parallel transient task did not finish")
 	}
-	if eng.CancelIfCurrent("wrong_id") {
-		t.Fatal("CancelIfCurrent must return false for non-matching task ID")
+	if eng.CancelTransient("scheduled") {
+		t.Fatal("CancelTransient must reject a scheduled task ID")
 	}
-	if !eng.CancelIfCurrent("job_transient_2") {
-		t.Fatal("CancelIfCurrent must return true for active task ID")
+	if !eng.CancelTransient("job_transient_2") {
+		t.Fatal("CancelTransient must accept an active transient task ID")
 	}
-	cRes := <-cancelDone
-	if cRes == nil || cRes.Success {
-		t.Fatalf("expected cancelled task not to succeed, got %+v", cRes)
+	select {
+	case result := <-cancelDone:
+		if result.Success {
+			t.Fatalf("expected cancelled task not to succeed, got %+v", result)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("cancelled transient task did not finish")
 	}
-	if st := eng.GetStatus(); st.State != StateIdle {
-		t.Fatalf("expected IDLE after transient cancel, got %s", st.State)
+	if st := eng.GetStatus(); st.State != StateRunning || st.CurrentTaskID != "scheduled" {
+		t.Fatalf("scheduled task was affected by transient cancellation: state=%s task=%s", st.State, st.CurrentTaskID)
 	}
 }
 

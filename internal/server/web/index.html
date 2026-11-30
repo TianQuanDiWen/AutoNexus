@@ -296,7 +296,7 @@
     <div class="header-actions"><div class="ws-indicator" role="status">
       <div id="wsDot" class="dot"></div>
       <span id="wsText">连接中...</span>
-    </div><button class="btn btn-secondary btn-sm" onclick="openSettingsModal()">设置</button></div>
+    </div><button id="btnMCPModal" class="btn btn-secondary btn-sm" onclick="openMCPModal()">AI 接入</button><button class="btn btn-secondary btn-sm" onclick="openSettingsModal()">设置</button></div>
   </header>
 
   <main class="container">
@@ -364,6 +364,90 @@
     </div>
   </div>
 
+  <div id="mcpModal" class="modal-overlay" style="z-index:135" onclick="if(event.target===this) closeMCPModal()">
+    <div class="modal-card mcp-modal-card">
+      <div class="modal-title"><span>AI / MCP 通用接入</span><button class="btn btn-secondary btn-sm" onclick="closeMCPModal()">✕</button></div>
+      <div class="mcp-grid">
+        <section class="mcp-card" aria-label="接入配置与权限">
+          <div class="mcp-row-between">
+            <span>启用 MCP 服务 (/mcp)</span>
+            <label class="switch"><input type="checkbox" id="chkMCPEnabled" aria-label="启用 MCP 服务"><span class="slider"></span></label>
+          </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="selMCPAccessScope">访问范围</label>
+            <select id="selMCPAccessScope" class="form-input" aria-describedby="mcpAccessScopeHelp" onchange="renderMCPAccessScope()">
+              <option value="local">仅本机</option>
+              <option value="lan" selected>局域网访问（默认）</option>
+              <option value="remote">远程访问</option>
+            </select>
+            <small id="mcpAccessScopeHelp" class="mcp-sub">允许局域网设备及路由器反向代理访问</small>
+          </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="selMCPPermissionLevel">权限等级</label>
+            <select id="selMCPPermissionLevel" class="form-input">
+              <option value="L0">L0 - 只读观测（查设备/调度/日志/读授权目录）</option>
+              <option value="L1">L1 - 授权目录读写（可修改 rw 目录文件）</option>
+              <option value="L2">L2 - 触发和调整授权任务（已有任务按宿主权限运行）</option>
+              <option value="L3">L3 - 宿主机完全托管（可修改任务程序和参数，并以宿主权限执行命令）</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="inpMCPDeviceName">设备标识（可选）</label>
+            <input type="text" id="inpMCPDeviceName" class="form-input" placeholder="留空自动使用系统主机名">
+          </div>
+          <div class="mcp-section-box">
+            <div class="mcp-row-between" style="border:0;padding:0;">
+              <span>MCP 访问令牌<small id="mcpTokenStatus" class="mcp-sub">尚未生成令牌</small></span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="rotateMCPToken()">生成 / 轮换</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnRevokeMCPToken" onclick="revokeMCPToken()">吊销</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnCopyMCPToken" onclick="copyMCPToken()" disabled>复制令牌</button>
+              </div>
+            </div>
+            <div id="mcpTokenRevealBox" class="mcp-token-box" style="display:none;">
+              <div class="mcp-sub" style="color:var(--pill-done-text);">新令牌仅明文显示这一次，请及时复制并保存。</div>
+              <code id="mcpTokenPlain" class="mcp-code"></code>
+            </div>
+          </div>
+          <div class="mcp-section-box">
+            <div class="mcp-row-between" style="border:0;padding:0;margin-bottom:6px;">
+              <span>授权目录策略（rw 须为独立目录，不得覆盖 ro 或受保护文件）</span>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="browseAddMCPDir()">+ 浏览添加目录</button>
+            </div>
+            <div id="mcpDirsList" class="mcp-list" style="max-height:130px;"></div>
+          </div>
+          <div class="mcp-section-box">
+            <div class="mcp-row-between" style="border:0;padding:0;margin-bottom:6px;">
+              <span>L2 允许触发/调参的已有任务<small class="mcp-sub">已有任务按宿主权限运行；未勾选时 L2 禁止触发</small></span>
+            </div>
+            <div id="mcpTasksList" class="mcp-list" style="max-height:110px;"></div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" class="btn btn-primary btn-sm" id="btnSaveMCPConfig" onclick="saveMCPConfig()">保存 MCP 配置</button>
+          </div>
+        </section>
+
+        <section class="mcp-card" aria-label="调用审计日志">
+          <div class="mcp-row-between" style="border:0;padding:0;">
+            <strong>审计日志（mcp-audit.jsonl 元数据）</strong>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadMCPAudit()">刷新</button>
+          </div>
+          <div class="mcp-two-cols">
+            <select id="selMCPAuditDecision" class="form-input" aria-label="审计决策筛选" onchange="loadMCPAudit()">
+              <option value="">全部决策</option>
+              <option value="allowed">允许执行</option>
+              <option value="denied">策略拒绝</option>
+              <option value="auth_failed">鉴权失败</option>
+            </select>
+            <input type="search" id="inpMCPAuditQuery" class="form-input" aria-label="搜索审计记录" placeholder="搜索工具/操作/目标/任务ID/错误…" oninput="loadMCPAudit()">
+          </div>
+          <div id="mcpAuditList" class="mcp-list mcp-audit-list"></div>
+        </section>
+      </div>
+      <div class="modal-footer"><button class="btn btn-secondary" onclick="closeMCPModal()">关闭</button></div>
+    </div>
+  </div>
+
   <div id="confirmModal" class="modal-overlay" style="z-index:150" onclick="if(event.target===this) finishConfirmation(false)">
     <div class="modal-card" style="max-width:400px"><div class="modal-title">确认操作</div><p id="confirmMessage"></p><div class="modal-footer"><button class="btn btn-secondary" onclick="finishConfirmation(false)">取消</button><button class="btn btn-primary" onclick="finishConfirmation(true)">确认</button></div></div>
   </div>
@@ -415,11 +499,6 @@
         <input type="text" id="taskIdInput" class="form-input" placeholder="例如: madoaxvv_daily">
       </div>
 
-      <div class="form-group">
-        <label class="form-label">关联游戏进程名 (任务完成后自动清理，逗号分隔)</label>
-        <input type="text" id="taskGamesInput" class="form-input" placeholder="例如: DOAXVV.exe, GameClient.exe">
-      </div>
-
       <div class="form-row">
         <div class="form-group">
           <label class="form-label">最长超时 (秒，0 为不限)</label>
@@ -452,7 +531,7 @@
   </div>
 
   <!-- 宿主机文件/目录选择器模态窗 (Server File Browser Modal) -->
-  <div id="fileBrowserModal" class="modal-overlay" style="z-index:110;" onclick="if(event.target===this) closeFileBrowser()">
+  <div id="fileBrowserModal" class="modal-overlay" style="z-index:145;" onclick="if(event.target===this) closeFileBrowser()">
     <div class="modal-card" style="max-width: 580px;">
       <div class="modal-title">
         <span id="fbModalTitle">选择可执行文件</span>
@@ -579,9 +658,11 @@
     let fbTargetMode = 'exe';
     let fbCurrentDir = '';
     let fbParentDir = '';
+    let fbOnSelectDir = null;
 
-    async function openFileBrowser(mode = 'exe') {
+    async function openFileBrowser(mode = 'exe', onSelectDir = null) {
       fbTargetMode = mode;
+      fbOnSelectDir = typeof onSelectDir === 'function' ? onSelectDir : null;
       document.getElementById('fbModalTitle').innerText = mode === 'dir' ? '选择工作目录' : '选择可执行程序 (EXE/脚本)';
       document.getElementById('fbBtnConfirmDir').style.display = mode === 'dir' ? 'block' : 'none';
       document.getElementById('fbSelectionHint').innerText = mode === 'dir' ? '进入目标目录后，点击右下角「选取当前目录」' : '点击文件夹进入，点击蓝色可执行文件直接选取';
@@ -590,7 +671,7 @@
       let startPath = '';
       if (mode === 'exe' && document.getElementById('taskExeInput').value) {
         startPath = document.getElementById('taskExeInput').value;
-      } else if (mode === 'dir' && document.getElementById('taskDirInput').value) {
+      } else if (mode === 'dir' && !fbOnSelectDir && document.getElementById('taskDirInput').value) {
         startPath = document.getElementById('taskDirInput').value;
       }
       await loadFSDir(startPath);
@@ -678,8 +759,10 @@
 
     function fbSelectCurrentDir() {
       if (fbCurrentDir) {
-        document.getElementById('taskDirInput').value = fbCurrentDir;
+        if (fbOnSelectDir) fbOnSelectDir(fbCurrentDir);
+        else document.getElementById('taskDirInput').value = fbCurrentDir;
       }
+      fbOnSelectDir = null;
       closeFileBrowser();
     }
 

@@ -16,6 +16,7 @@ import (
 	"autonexus/internal/config"
 	"autonexus/internal/engine"
 	"autonexus/internal/executor"
+	"autonexus/internal/mcpserver"
 )
 
 func setupTestServer(t *testing.T) (*Server, *config.Manager, *engine.Engine) {
@@ -35,6 +36,8 @@ func setupTestServer(t *testing.T) (*Server, *config.Manager, *engine.Engine) {
 	runner := executor.NewRunner(broadcaster)
 	eng := engine.NewEngine(cfgMgr, runner, broadcaster)
 	srv := NewServer(cfgMgr, eng, broadcaster)
+	audit := mcpserver.NewAuditLogger(filepath.Join(tempDir, "logs", "mcp-audit.jsonl"))
+	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, audit))
 	t.Cleanup(func() {
 		eng.Close()
 	})
@@ -1171,5 +1174,123 @@ func TestServerDuplicateTaskMAAEntryConcurrent(t *testing.T) {
 	}
 	if len(root.Instances[0].Tasks) != 1+n {
 		t.Fatalf("Expected %d entries after concurrent duplicates, got %d", 1+n, len(root.Instances[0].Tasks))
+	}
+}
+
+func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
+	srv, cfgMgr, _ := setupTestServer(t)
+	if err := cfgMgr.UpdateAuthToken("console-pass-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 通过本机控制台接口开启 MCP，默认允许局域网接入。
+	cfgBody, _ := json.Marshal(map[string]any{
+		"enabled":          true,
+		"permission_level": "L1",
+		"directories":      []map[string]string{{"path": t.TempDir(), "mode": "ro"}},
+	})
+	recCfg := httptest.NewRecorder()
+	reqCfg := authedRequest("POST", "/api/v1/mcp/config", bytes.NewReader(cfgBody), srv.SessionToken())
+	reqCfg.RemoteAddr = "127.0.0.1:50000"
+	reqCfg.Host = "127.0.0.1:18080"
+	srv.Handler().ServeHTTP(recCfg, reqCfg)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating MCP config, got %d: %s", recCfg.Code, recCfg.Body.String())
+	}
+	var cfgResp struct {
+		GeneratedToken string `json:"generated_token"`
+		TokenSet       bool   `json:"token_set"`
+		AccessScope    string `json:"access_scope"`
+	}
+	_ = json.Unmarshal(recCfg.Body.Bytes(), &cfgResp)
+	if !cfgResp.TokenSet || cfgResp.GeneratedToken == "" || cfgResp.AccessScope != config.MCPAccessLAN {
+		t.Fatalf("expected a new token and default LAN access, got %+v", cfgResp)
+	}
+	mcpTok := cfgResp.GeneratedToken
+
+	// 1. MCP Token 不得访问控制台管理接口 (401)
+	recCrossAPI := httptest.NewRecorder()
+	reqCrossAPI := authedRequest("GET", "/api/v1/mcp/config", nil, mcpTok)
+	reqCrossAPI.RemoteAddr = "127.0.0.1:50000"
+	reqCrossAPI.Host = "127.0.0.1:18080"
+	srv.Handler().ServeHTTP(recCrossAPI, reqCrossAPI)
+	if recCrossAPI.Code != http.StatusUnauthorized {
+		t.Fatalf("expected MCP token to be rejected by /api/v1/mcp/config, got %d", recCrossAPI.Code)
+	}
+
+	// 2. MCP 的局域网访问独立于控制台的局域网开关。
+	rpcBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	recRemoteMCP := httptest.NewRecorder()
+	reqRemoteMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), mcpTok)
+	reqRemoteMCP.RemoteAddr = "192.168.3.20:50000"
+	reqRemoteMCP.Host = "192.168.3.9:18080"
+	reqRemoteMCP.Header.Set("Content-Type", "application/json")
+	reqRemoteMCP.Header.Set("Accept", "application/json, text/event-stream")
+	srv.Handler().ServeHTTP(recRemoteMCP, reqRemoteMCP)
+	if recRemoteMCP.Code != http.StatusOK {
+		t.Fatalf("expected 200 on LAN /mcp, got %d: %s", recRemoteMCP.Code, recRemoteMCP.Body.String())
+	}
+
+	// 3. 回环携带合法 MCP Token 放行 200（即使控制台已关闭 LAN）
+	if err := cfgMgr.UpdateLANEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	recLoopbackMCP := httptest.NewRecorder()
+	reqLoopbackMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), mcpTok)
+	reqLoopbackMCP.RemoteAddr = "127.0.0.1:50000"
+	reqLoopbackMCP.Host = "127.0.0.1:18080"
+	reqLoopbackMCP.Header.Set("Content-Type", "application/json")
+	reqLoopbackMCP.Header.Set("Accept", "application/json, text/event-stream")
+	srv.Handler().ServeHTTP(recLoopbackMCP, reqLoopbackMCP)
+	if recLoopbackMCP.Code != http.StatusOK {
+		t.Fatalf("expected 200 on loopback /mcp, got %d: %s", recLoopbackMCP.Code, recLoopbackMCP.Body.String())
+	}
+
+	// 4. 控制台密码与桌面 sessionToken 均不得访问 /mcp
+	for _, consoleCred := range []string{"console-pass-1", srv.SessionToken()} {
+		recCrossMCP := httptest.NewRecorder()
+		reqCrossMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), consoleCred)
+		reqCrossMCP.RemoteAddr = "127.0.0.1:50000"
+		reqCrossMCP.Host = "127.0.0.1:18080"
+		reqCrossMCP.Header.Set("Content-Type", "application/json")
+		srv.Handler().ServeHTTP(recCrossMCP, reqCrossMCP)
+		if recCrossMCP.Code != http.StatusUnauthorized {
+			t.Fatalf("expected console credential to be rejected on /mcp, got %d", recCrossMCP.Code)
+		}
+	}
+
+	// 5. 开启局域网控制台且未设密码时，/api/v1/mcp/* 管理接口仍仅允许本机回环访问 (403)
+	if err := cfgMgr.UpdateLANEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgMgr.UpdateAuthToken(""); err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodGet, "/api/v1/mcp/config", nil},
+		{http.MethodPost, "/api/v1/mcp/config", cfgBody},
+		{http.MethodPost, "/api/v1/mcp/token/rotate", nil},
+		{http.MethodPost, "/api/v1/mcp/token/revoke", nil},
+		{http.MethodGet, "/api/v1/mcp/audit", nil},
+	} {
+		recLAN := httptest.NewRecorder()
+		var bodyReader *bytes.Reader
+		if ep.body != nil {
+			bodyReader = bytes.NewReader(ep.body)
+		} else {
+			bodyReader = bytes.NewReader(nil)
+		}
+		reqLAN := httptest.NewRequest(ep.method, ep.path, bodyReader)
+		reqLAN.RemoteAddr = "192.168.3.20:50000"
+		reqLAN.Host = "192.168.3.9:18080"
+		srv.Handler().ServeHTTP(recLAN, reqLAN)
+		if recLAN.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-loopback %s %s even with LANEnabled && no AuthToken, got %d: %s",
+				ep.method, ep.path, recLAN.Code, recLAN.Body.String())
+		}
 	}
 }

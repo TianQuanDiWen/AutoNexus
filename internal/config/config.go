@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +21,7 @@ type TaskConfig struct {
 	Executable          string            `json:"executable"`                   // 执行程序路径 (如 madoaxvv-agent.exe)
 	Args                []string          `json:"args"`                         // 启动命令行参数
 	WorkingDir          string            `json:"working_dir"`                  // 工作目录 (留空则使用可执行文件所在目录)
-	GameProcessNames    []string          `json:"game_process_names"`           // 关联游戏进程名，用于任务结束后的残留清理
+	GameProcessNames    []string          `json:"game_process_names,omitempty"` // 兼容旧配置，进程清理由任务所属作业负责
 	TimeoutSeconds      int               `json:"timeout_seconds"`              // 最大运行时长限制 (秒，0 为不限)
 	NoLogTimeoutSeconds int               `json:"no_log_timeout_seconds"`       // 静默无日志卡死检测阈值 (秒，0 为禁用)
 	CooldownSeconds     int               `json:"cooldown_seconds"`             // 任务结束后的冷却释放时间 (秒，默认 5~10s)
@@ -39,6 +41,30 @@ type TaskConfig struct {
 	MinimalEnv      bool              `json:"-"`
 	ExtraEnv        map[string]string `json:"-"`
 	SkipFileLog     bool              `json:"-"`
+	HideConsole     bool              `json:"-"`
+}
+
+// MCPDirPolicy MCP 目录读写授权条目。
+type MCPDirPolicy struct {
+	Path string `json:"path"`
+	Mode string `json:"mode"` // "ro" / "rw"
+}
+
+const (
+	MCPAccessLocal  = "local"
+	MCPAccessLAN    = "lan"
+	MCPAccessRemote = "remote"
+)
+
+// MCPConfig 标准化 MCP Server 接入、权限分级与授权范围配置。
+type MCPConfig struct {
+	Enabled         bool           `json:"enabled"`
+	AccessScope     string         `json:"access_scope"`
+	DeviceName      string         `json:"device_name"`
+	PermissionLevel string         `json:"permission_level"` // "L0" / "L1" / "L2" / "L3"
+	TokenHash       string         `json:"token_hash,omitempty"`
+	Directories     []MCPDirPolicy `json:"directories"`
+	AllowedTaskIDs  []string       `json:"allowed_task_ids"` // L2 允许触发/调参的已有任务 ID 列表
 }
 
 // Config 全局服务配置
@@ -50,6 +76,7 @@ type Config struct {
 	Theme           string        `json:"theme"`            // 界面主题: auto(跟随系统深浅色)/dark/light
 	ScheduleEnabled bool          `json:"schedule_enabled"` // 是否开启每日自动定时调度
 	ScheduleTime    string        `json:"schedule_time"`    // 每日自动调度启动时间 (如 "04:05")
+	MCP             MCPConfig     `json:"mcp"`              // 标准 MCP AI 接入与权限配置
 	Tasks           []*TaskConfig `json:"tasks"`            // 任务列表（按调度顺序排列）
 }
 
@@ -63,7 +90,14 @@ func DefaultConfig() *Config {
 		Theme:           "auto",
 		ScheduleEnabled: false,
 		ScheduleTime:    "04:05",
-		Tasks:           []*TaskConfig{},
+		MCP: MCPConfig{
+			Enabled:         false,
+			AccessScope:     MCPAccessLAN,
+			PermissionLevel: "L0",
+			Directories:     []MCPDirPolicy{},
+			AllowedTaskIDs:  []string{},
+		},
+		Tasks: []*TaskConfig{},
 	}
 }
 
@@ -117,6 +151,20 @@ func (m *Manager) loadOrCreate() error {
 	if cfg.Theme == "" {
 		cfg.Theme = "auto"
 	}
+	if cfg.MCP.PermissionLevel == "" {
+		cfg.MCP.PermissionLevel = "L0"
+	}
+	scope, err := normalizeMCPAccessScope(cfg.MCP.AccessScope)
+	if err != nil {
+		return err
+	}
+	cfg.MCP.AccessScope = scope
+	if cfg.MCP.Directories == nil {
+		cfg.MCP.Directories = []MCPDirPolicy{}
+	}
+	if cfg.MCP.AllowedTaskIDs == nil {
+		cfg.MCP.AllowedTaskIDs = []string{}
+	}
 	for _, t := range cfg.Tasks {
 		if t.RefreshTime == "" {
 			t.RefreshTime = "04:00"
@@ -168,8 +216,210 @@ func (m *Manager) Get() Config {
 		Theme:           m.cfg.Theme,
 		ScheduleEnabled: m.cfg.ScheduleEnabled,
 		ScheduleTime:    m.cfg.ScheduleTime,
+		MCP:             cloneMCPConfig(m.cfg.MCP),
 		Tasks:           tasksCopy,
 	}
+}
+
+// FilePath 返回当前配置管理器关联的配置文件路径。
+func (m *Manager) FilePath() string {
+	return m.filePath
+}
+
+// GetMCP 获取独立的 MCP 配置快照。
+func (m *Manager) GetMCP() MCPConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneMCPConfig(m.cfg.MCP)
+}
+
+func cloneMCPConfig(src MCPConfig) MCPConfig {
+	out := src
+	out.Directories = append([]MCPDirPolicy{}, src.Directories...)
+	out.AllowedTaskIDs = append([]string{}, src.AllowedTaskIDs...)
+	return out
+}
+
+// MCPUpdateInput 控制台更新 MCP 配置时的入参（不含 TokenHash）。
+type MCPUpdateInput struct {
+	Enabled         bool           `json:"enabled"`
+	AccessScope     string         `json:"access_scope"`
+	DeviceName      string         `json:"device_name"`
+	PermissionLevel string         `json:"permission_level"`
+	Directories     []MCPDirPolicy `json:"directories"`
+	AllowedTaskIDs  []string       `json:"allowed_task_ids"`
+}
+
+// ValidMCPPermissionLevel 判断 MCP 权限等级是否合法。
+func ValidMCPPermissionLevel(level string) bool {
+	switch level {
+	case "L0", "L1", "L2", "L3":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeMCPAccessScope(scope string) (string, error) {
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	switch scope {
+	case "":
+		return MCPAccessLAN, nil
+	case MCPAccessLocal, MCPAccessLAN, MCPAccessRemote:
+		return scope, nil
+	default:
+		return "", fmt.Errorf("无效的 MCP 访问范围 %q", scope)
+	}
+}
+
+func normalizeMCPConfigInput(in MCPUpdateInput) (MCPConfig, error) {
+	scope, err := normalizeMCPAccessScope(in.AccessScope)
+	if err != nil {
+		return MCPConfig{}, err
+	}
+	level := strings.ToUpper(strings.TrimSpace(in.PermissionLevel))
+	if level == "" {
+		level = "L0"
+	}
+	if !ValidMCPPermissionLevel(level) {
+		return MCPConfig{}, fmt.Errorf("无效的 MCP 权限等级 %q，仅支持 L0/L1/L2/L3", in.PermissionLevel)
+	}
+
+	dirs := make([]MCPDirPolicy, 0, len(in.Directories))
+	dirIndex := make(map[string]int)
+	for _, d := range in.Directories {
+		p := filepath.Clean(strings.TrimSpace(d.Path))
+		if p == "" || p == "." {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			return MCPConfig{}, fmt.Errorf("授权目录必须为绝对路径: %q", d.Path)
+		}
+		mode := strings.ToLower(strings.TrimSpace(d.Mode))
+		if mode == "" {
+			mode = "ro"
+		}
+		if mode != "ro" && mode != "rw" {
+			return MCPConfig{}, fmt.Errorf("授权目录 %q 权限仅支持 ro 或 rw", p)
+		}
+		key := p
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(p)
+		}
+		if idx, exists := dirIndex[key]; exists {
+			dirs[idx] = MCPDirPolicy{Path: p, Mode: mode}
+		} else {
+			dirIndex[key] = len(dirs)
+			dirs = append(dirs, MCPDirPolicy{Path: p, Mode: mode})
+		}
+	}
+
+	for _, rw := range dirs {
+		if rw.Mode != "rw" {
+			continue
+		}
+		for _, other := range dirs {
+			if other.Mode == "ro" && isWithinDirPath(rw.Path, other.Path) {
+				return MCPConfig{}, fmt.Errorf("可写目录 %q 不能包含只读目录 %q，请将 rw 配置为独立目录", rw.Path, other.Path)
+			}
+		}
+	}
+
+	taskIDs := make([]string, 0, len(in.AllowedTaskIDs))
+	seenTask := make(map[string]bool)
+	for _, rawID := range in.AllowedTaskIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seenTask[id] {
+			continue
+		}
+		seenTask[id] = true
+		taskIDs = append(taskIDs, id)
+	}
+
+	return MCPConfig{
+		Enabled:         in.Enabled,
+		AccessScope:     scope,
+		DeviceName:      strings.TrimSpace(in.DeviceName),
+		PermissionLevel: level,
+		Directories:     dirs,
+		AllowedTaskIDs:  taskIDs,
+	}, nil
+}
+
+func isWithinDirPath(root, target string) bool {
+	r := filepath.Clean(root)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		r = strings.ToLower(r)
+		t = strings.ToLower(t)
+	}
+	rel, err := filepath.Rel(r, t)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// UpdateMCP 更新 MCP 接入与权限配置；若开启且尚未生成过令牌，将自动生成并一次性返回明文令牌。
+func (m *Manager) UpdateMCP(in MCPUpdateInput) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	previous := cloneMCPConfig(m.cfg.MCP)
+	if in.AccessScope == "" {
+		in.AccessScope = previous.AccessScope
+	}
+	next, err := normalizeMCPConfigInput(in)
+	if err != nil {
+		return "", err
+	}
+
+	var generated string
+	next.TokenHash = previous.TokenHash
+	if next.Enabled && next.TokenHash == "" {
+		plain, hash, genErr := GenerateMCPToken()
+		if genErr != nil {
+			return "", genErr
+		}
+		next.TokenHash = hash
+		generated = plain
+	}
+
+	m.cfg.MCP = next
+	if err := m.saveLocked(); err != nil {
+		m.cfg.MCP = previous
+		return "", err
+	}
+	return generated, nil
+}
+
+// RotateMCPToken 生成并落盘新的 MCP 接入令牌，旧令牌立即失效。
+func (m *Manager) RotateMCPToken() (string, error) {
+	plain, hash, err := GenerateMCPToken()
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	previous := m.cfg.MCP.TokenHash
+	m.cfg.MCP.TokenHash = hash
+	if err := m.saveLocked(); err != nil {
+		m.cfg.MCP.TokenHash = previous
+		return "", err
+	}
+	return plain, nil
+}
+
+// RevokeMCPToken 吊销当前 MCP 令牌并关闭 MCP 入口。
+func (m *Manager) RevokeMCPToken() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	previous := cloneMCPConfig(m.cfg.MCP)
+	m.cfg.MCP.TokenHash = ""
+	m.cfg.MCP.Enabled = false
+	if err := m.saveLocked(); err != nil {
+		m.cfg.MCP = previous
+		return err
+	}
+	return nil
 }
 
 // UpdateTasks 更新任务列表并落盘持久化
@@ -300,7 +550,7 @@ func (m *Manager) AddTask(task *TaskConfig) error {
 	return m.saveLocked()
 }
 
-// UpdateTask 更新已有任务配置并落盘
+// UpdateTask 更新已有任务配置并落盘，落盘失败时回滚内存值。
 func (m *Manager) UpdateTask(task *TaskConfig) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -312,9 +562,13 @@ func (m *Manager) UpdateTask(task *TaskConfig) error {
 		return fmt.Errorf("可执行文件路径不能为空")
 	}
 
-	found := false
+	idx := -1
+	var previous *TaskConfig
 	for i, t := range m.cfg.Tasks {
 		if t.ID == task.ID {
+			if task.GameProcessNames == nil {
+				task.GameProcessNames = t.GameProcessNames
+			}
 			if task.RefreshTime == "" {
 				task.RefreshTime = t.RefreshTime
 			}
@@ -334,29 +588,87 @@ func (m *Manager) UpdateTask(task *TaskConfig) error {
 				// 与既有"新值零值回退旧值"模式一致：更新请求未携带别名映射时保留原有别名
 				task.MaaEntryAliases = t.MaaEntryAliases
 			}
-			effectiveWorkingDir := func(dir, executable string) string {
-				if dir == "" {
-					dir = filepath.Dir(executable)
-				}
-				return filepath.Clean(dir)
-			}
-			pathChanged := task.Executable != t.Executable || effectiveWorkingDir(task.WorkingDir, task.Executable) != effectiveWorkingDir(t.WorkingDir, t.Executable)
-			if pathChanged || !maa.HasInterface(task.WorkingDir, task.Executable) {
-				task.MAAConfigID = ""
-				task.MAAConfigName = ""
-			} else if task.MAAConfigID == "" {
-				task.MAAConfigID = t.MAAConfigID
-				task.MAAConfigName = t.MAAConfigName
-			}
+			normalizeTaskMAABinding(task, t)
+			previous = t
+			idx = i
 			m.cfg.Tasks[i] = task
-			found = true
 			break
 		}
 	}
-	if !found {
+	if idx < 0 {
 		return fmt.Errorf("未找到任务 ID '%s'", task.ID)
 	}
-	return m.saveLocked()
+	if err := m.saveLocked(); err != nil {
+		m.cfg.Tasks[idx] = previous
+		return err
+	}
+	return nil
+}
+
+// UpdateTaskFields 在同一互斥锁内基于最新任务快照增量更新指定字段并落盘；失败时恢复原任务，避免覆盖并发写入的运行统计。
+func (m *Manager) UpdateTaskFields(taskID string, mutate func(task *TaskConfig) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for i, current := range m.cfg.Tasks {
+		if current.ID != taskID {
+			continue
+		}
+		updated := cloneTaskConfig(current)
+		if err := mutate(updated); err != nil {
+			return err
+		}
+		if updated.Executable == "" {
+			return fmt.Errorf("可执行文件路径不能为空")
+		}
+		normalizeTaskMAABinding(updated, current)
+		m.cfg.Tasks[i] = updated
+		if err := m.saveLocked(); err != nil {
+			m.cfg.Tasks[i] = current
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("未找到任务 ID '%s'", taskID)
+}
+
+func cloneTaskConfig(t *TaskConfig) *TaskConfig {
+	item := *t
+	if t.Args != nil {
+		item.Args = append([]string{}, t.Args...)
+	}
+	if t.GameProcessNames != nil {
+		item.GameProcessNames = append([]string{}, t.GameProcessNames...)
+	}
+	if t.LastSuccess != nil {
+		v := *t.LastSuccess
+		item.LastSuccess = &v
+	}
+	if t.MaaEntryAliases != nil {
+		aliases := make(map[string]string, len(t.MaaEntryAliases))
+		for k, v := range t.MaaEntryAliases {
+			aliases[k] = v
+		}
+		item.MaaEntryAliases = aliases
+	}
+	return &item
+}
+
+func normalizeTaskMAABinding(updated, previous *TaskConfig) {
+	effectiveWorkingDir := func(dir, executable string) string {
+		if dir == "" {
+			dir = filepath.Dir(executable)
+		}
+		return filepath.Clean(dir)
+	}
+	pathChanged := updated.Executable != previous.Executable || effectiveWorkingDir(updated.WorkingDir, updated.Executable) != effectiveWorkingDir(previous.WorkingDir, previous.Executable)
+	if pathChanged || !maa.HasInterface(updated.WorkingDir, updated.Executable) {
+		updated.MAAConfigID = ""
+		updated.MAAConfigName = ""
+	} else if updated.MAAConfigID == "" {
+		updated.MAAConfigID = previous.MAAConfigID
+		updated.MAAConfigName = previous.MAAConfigName
+	}
 }
 
 // UpdateTaskMAABinding updates only the two saved MAA binding fields atomically.

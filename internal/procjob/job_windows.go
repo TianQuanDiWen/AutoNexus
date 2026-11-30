@@ -4,11 +4,22 @@ package procjob
 
 import (
 	"fmt"
+	"os/exec"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// HideConsole configures a background command to launch without a console window.
+func HideConsole(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+	cmd.SysProcAttr.HideWindow = true
+}
 
 type windowsJob struct {
 	mu     sync.Mutex

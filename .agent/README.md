@@ -38,7 +38,7 @@ AutoNexus/
 │   │   ├── job_windows.go      # Windows 原生 JobObject API 绑定（KILL_ON_JOB_CLOSE）
 │   │   └── job_other.go        # 非 Windows 平台进程组杀死降级实现
 │   ├── executor/               # 【执行层】单任务执行器与日志流分发
-│   │   ├── executor.go         # 管道异步消费、Python环境注入、卡死超时检测、双重强杀兜底、taskkill 残留清理
+│   │   ├── executor.go         # 管道异步消费、Python 环境注入、超时检测和作业内进程清理
 │   │   └── log.go              # Broadcaster 广播中心（原地 copy 环形历史缓冲、非阻塞 WebSocket 分发）
 │   ├── engine/                 # 【调度层】串行状态机调度引擎
 │   │   └── engine.go           # IDLE/PREPARE/RUNNING/COOLING/STOPPING 状态转移、队列轮转、智能冷却预检
@@ -67,7 +67,7 @@ type TaskConfig struct {
     Executable          string   `json:"executable"`            // 执行程序路径 (如 D:\Path\agent.exe)
     Args                []string `json:"args"`                  // 启动命令行参数切片
     WorkingDir          string   `json:"working_dir"`           // 工作目录 (留空默认使用可执行文件同级目录)
-    GameProcessNames    []string `json:"game_process_names"`    // 关联进程名 (如 DOAXVV.exe，任务结束后由 taskkill 强制清理)
+    GameProcessNames    []string `json:"game_process_names,omitempty"` // 兼容旧配置
     TimeoutSeconds      int      `json:"timeout_seconds"`       // 最大运行时长限制 (秒，0 为不限)
     NoLogTimeoutSeconds int      `json:"no_log_timeout_seconds"`// 静默无日志卡死检测阈值 (秒，0 为禁用)
     CooldownSeconds     int      `json:"cooldown_seconds"`      // 任务结束后的冷却释放时间 (秒，允许显式配置 0)
@@ -128,8 +128,8 @@ type TaskConfig struct {
    - 前端 `parseCommandLine` 引入 `hasToken` 状态机以区分空字符串 Token，并启发式识别尾部反斜杠闭合。
    - 提权重新拉起使用官方标准库 `windows.ComposeCommandLine(args)`。
 
-6. **进程残留清理名称容错**：
-   - `KillProcessesByName` 中必须通过 `filepath.Base` 截取文件名，并自动为缺少扩展名的进程追加 `.exe` 后缀，按指定进程名执行清理；调用仍可能因权限或进程状态失败。
+6. **进程残留清理**：
+   - Windows 上每个任务有独立 Job Object。任务结束后关闭该 Job Object，清理纳管的残留进程。
 
 7. **Broadcaster 环形缓冲内存优化**：
    - 日志历史记录填满 `maxHistory` 时，必须使用 `copy(b.history, b.history[1:])` 原地移位覆盖，**严禁**使用 `b.history = b.history[1:]`，防止切片容量衰退导致堆内存无限重新分配。
@@ -156,7 +156,7 @@ type TaskConfig struct {
 - 通用设置接口须在全部参数校验通过后调用 `Manager.UpdateSettings`，同一锁内更新局域网开关与主题并一次落盘，写入失败恢复内存值，禁止先保存局域网开关再校验主题。文件浏览器列表的文字、背景、边框和悬停色均使用主题变量，避免浅色模式下继承深色文字却保留固定深色背景。
 - 访问密码（`auth_token`）使用标准库 `crypto/pbkdf2`（`pbkdf2-sha256` + 随机盐）哈希存储，读取旧版明文配置时自动迁移。设密码后所有请求（含 `127.0.0.1`/`localhost` 回环）均须携带有效凭据，桌面 WebView2 通过向控制台源顶层页面注入进程内存随机会话令牌（`window.__autonexusSessionToken`）自动认证；局域网来源不得使用内存会话令牌，双开身份探测接受 `401` + `WWW-Authenticate: Bearer realm="autonexus"`。
 - 每日自动调度到点若引擎正忙，按固定间隔持续重试（默认每 30 秒，最长 6 小时），直至引擎空闲补拉队列或超时放弃，避免整天日常任务被静默跳过。
-- 预留底座原语（当前版本尚未接入远程控制面）：`internal/procjob` 提供受限令牌派生（禁用 Administrators + Medium `S-1-16-8192` + `WRITE_RESTRICTED`，`DETACHED_PROCESS`，跳过宿主按进程名清理），`internal/winsec` 提供跨级重解析点校验与 Windows 目录句柄锁定，`engine.Engine.RunTransient` 提供独占临时任务执行槽，`executor.Broadcaster.StartTaskMirror` 提供有界旁路日志镜像。
+- 标准 MCP Server（`internal/mcpserver`，基于官方 `github.com/modelcontextprotocol/go-sdk/mcp`）复用主 HTTP 端口挂载 `/mcp`（无状态 Streamable HTTP + JSON 响应），访问范围可配置为仅本机、局域网（默认）或远程。远程模式校验 MCP Bearer 令牌及请求携带的 Origin。外网传输由 HTTPS 反代或加密网络保护。MCP 令牌以 SHA-256 哈希落盘，控制台 `/api/v1/mcp/*` 使用控制台凭据。支持 `L0`–`L3` 持久化权限分级、基于 `os.Root` 与实际目标最长前缀的目录策略，以及 JSONL 审计日志（`logs/mcp-audit.jsonl`，10 MiB 轮转）。`L2` 触发及有限调参限于明确授权的已有任务。`L3` 才能修改任务参数、工作目录和程序，或通过 `exec_run` 以宿主权限执行命令。
 - MAA/MXU 预设 ID 可能在重新编译或重建后变化。调度启动时优先使用仍有效的原 ID；失效后按原保存名称唯一匹配；仍无唯一名称匹配且仅有一个现存预设时可自动迁移；存在多个候选且无法唯一判定时停止并报错。迁移只原子更新 AutoNexus 任务的 MAA 绑定 ID/name 字段，并写日志。`maa.EnsureActiveProfile` 保持严格 ID 校验语义，恢复由新的解析入口承担。
 
 在执行修改后，务必在项目根目录下通过终端进行闭环回归验证：

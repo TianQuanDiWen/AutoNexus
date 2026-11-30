@@ -21,12 +21,11 @@ import (
 
 // TaskResult 任务执行结果报告
 type TaskResult struct {
-	TaskID    string        `json:"task_id"`
-	Success   bool          `json:"success"`
-	ExitCode  int           `json:"exit_code"`
-	Duration  time.Duration `json:"duration"`
-	ErrorMsg  string        `json:"error_msg,omitempty"`
-	CleanedUp []string      `json:"cleaned_up,omitempty"`
+	TaskID   string        `json:"task_id"`
+	Success  bool          `json:"success"`
+	ExitCode int           `json:"exit_code"`
+	Duration time.Duration `json:"duration"`
+	ErrorMsg string        `json:"error_msg,omitempty"`
 }
 
 // Runner 负责单项任务的安全隔离执行与管道流式消费
@@ -39,12 +38,13 @@ func NewRunner(b *Broadcaster) *Runner {
 	return &Runner{broadcaster: b}
 }
 
-// Run 串行运行单个自动化任务
+// Run 在独立进程作业中运行单个任务。
 func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskResult) {
 	startTime := time.Now()
 	res = &TaskResult{
-		TaskID:  task.ID,
-		Success: false,
+		TaskID:   task.ID,
+		Success:  false,
+		ExitCode: -1,
 	}
 
 	if ctx.Err() != nil {
@@ -63,7 +63,8 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 	r.broadcaster.EmitSystemLog(task.ID, fmt.Sprintf(">>> 准备启动任务 [%s] (%s)", task.Name, exePath))
 
 	// 解除 Windows 下载文件锁定，防止系统弹出 "打开文件 - 安全警告"
-	if runtime.GOOS == "windows" {
+	// MCP 临时命令（SkipFileLog）与受限任务跳过该操作，避免额外修改目标文件 ADS。
+	if runtime.GOOS == "windows" && !task.RestrictedToken && !task.SkipFileLog {
 		_ = os.Remove(exePath + ":Zone.Identifier")
 	}
 
@@ -91,6 +92,9 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 		}
 	}
 	cmd := exec.CommandContext(ctx, exePath, cleanArgs...)
+	if task.HideConsole {
+		procjob.HideConsole(cmd)
+	}
 	// 取消检查与已建管道清理交给 cmd.Start() 处理；启动后的进程树终止仍由 JobObject 控制。
 	cmd.Cancel = nil
 	if workingDir != "" {
@@ -272,15 +276,6 @@ waitLoop:
 		}
 	}
 
-	// 6. 任务结束后的外部残留进程清理（按进程名清理仅用于普通宿主游戏任务；受限任务只通过 JobObject 清理自身进程树）
-	if len(task.GameProcessNames) > 0 && !task.RestrictedToken {
-		cleaned := KillProcessesByName(task.GameProcessNames)
-		if len(cleaned) > 0 {
-			res.CleanedUp = cleaned
-			r.broadcaster.EmitSystemLog(task.ID, fmt.Sprintf("清理残留关联进程: %v", cleaned))
-		}
-	}
-
 	res.Duration = time.Since(startTime)
 	if res.Success {
 		r.broadcaster.EmitSystemLog(task.ID, fmt.Sprintf("<<< 任务 [%s] 执行成功完成，耗时: %s", task.Name, res.Duration.Round(time.Millisecond)))
@@ -291,41 +286,19 @@ waitLoop:
 	return res
 }
 
-// KillProcessesByName 尝试按进程名强制终结残留的外部进程（如 DOAXVV.exe）
-func KillProcessesByName(processNames []string) []string {
-	var killed []string
-	for _, rawName := range processNames {
-		name := strings.Trim(strings.TrimSpace(rawName), `"'`)
-		name = filepath.Base(name)
-		if name == "" || name == "." {
-			continue
-		}
-		// 缺省容错：若未提供 .exe 后缀，自动补齐以确保 taskkill /IM 能精准匹配 Windows 进程映像
-		if !strings.HasSuffix(strings.ToLower(name), ".exe") {
-			name += ".exe"
-		}
-		// /F 强制终止，/T 终止该进程及其派生子进程，/IM 指定映像名称
-		cmd := exec.Command("taskkill", "/F", "/T", "/IM", name)
-		if out, err := cmd.CombinedOutput(); err == nil || strings.Contains(string(out), "SUCCESS") || strings.Contains(string(out), "成功") {
-			killed = append(killed, fmt.Sprintf("%s (killed)", name))
-		}
-	}
-	return killed
-}
-
 func buildTaskEnv(task *config.TaskConfig) []string {
 	var base []string
 	if task.MinimalEnv {
 		allow := map[string]bool{
-			"SYSTEMROOT":            true,
-			"SYSTEMDRIVE":           true,
-			"WINDIR":                true,
-			"PATH":                  true,
-			"COMSPEC":               true,
-			"OS":                    true,
-			"PATHEXT":               true,
+			"SYSTEMROOT":             true,
+			"SYSTEMDRIVE":            true,
+			"WINDIR":                 true,
+			"PATH":                   true,
+			"COMSPEC":                true,
+			"OS":                     true,
+			"PATHEXT":                true,
 			"PROCESSOR_ARCHITECTURE": true,
-			"NUMBER_OF_PROCESSORS":  true,
+			"NUMBER_OF_PROCESSORS":   true,
 		}
 		for _, kv := range os.Environ() {
 			k, _, ok := strings.Cut(kv, "=")

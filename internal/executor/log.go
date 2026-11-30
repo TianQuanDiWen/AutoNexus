@@ -86,6 +86,11 @@ func (b *Broadcaster) StartTaskSessionWithOptions(taskID string, persistFile boo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	b.taskLogs[taskID] = make([]LogEntry, 0, 100)
+	if !persistFile {
+		return
+	}
+
 	if b.activeTaskFile != nil {
 		old := b.activeTaskFile
 		b.activeTaskFile = nil
@@ -95,9 +100,8 @@ func (b *Broadcaster) StartTaskSessionWithOptions(taskID string, persistFile boo
 	}
 
 	b.activeTaskID = taskID
-	b.taskLogs[taskID] = make([]LogEntry, 0, 100)
 
-	if persistFile && b.logDir != "" {
+	if b.logDir != "" {
 		_ = os.MkdirAll(b.logDir, 0755)
 		// 即使旧会话的 I/O 尚未返回，也不复用其日志文件。
 		f, err := os.CreateTemp(b.logDir, sanitizeTaskID(taskID)+".session-"+time.Now().UTC().Format("20060102T150405.000000000")+"-*.log")

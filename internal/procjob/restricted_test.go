@@ -7,10 +7,38 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func assertTokenIntegrityAtMostMedium(t *testing.T, tok windows.Token) {
+	t.Helper()
+	gotRID, err := getTokenIntegrityRID(tok)
+	if err != nil {
+		t.Fatalf("getTokenIntegrityRID(derived) failed: %v", err)
+	}
+	if gotRID > mediumIntegrityRID {
+		t.Fatalf("expected integrity <= Medium (0x%x), got 0x%x", mediumIntegrityRID, gotRID)
+	}
+
+	var procTok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &procTok); err != nil {
+		t.Fatalf("OpenProcessToken failed: %v", err)
+	}
+	defer procTok.Close()
+
+	procRID, err := getTokenIntegrityRID(procTok)
+	if err != nil {
+		t.Fatalf("getTokenIntegrityRID(process) failed: %v", err)
+	}
+	if procRID > mediumIntegrityRID {
+		if gotRID != mediumIntegrityRID {
+			t.Fatalf("expected elevated process integrity (0x%x) to lower to Medium (0x%x), got 0x%x", procRID, mediumIntegrityRID, gotRID)
+		}
+	} else if gotRID > procRID {
+		t.Fatalf("expected derived integrity (0x%x) not to exceed process integrity (0x%x)", gotRID, procRID)
+	}
+}
 
 func TestBuildAndApplyRestrictedToken(t *testing.T) {
 	tok, err := BuildRestrictedToken()
@@ -19,17 +47,8 @@ func TestBuildAndApplyRestrictedToken(t *testing.T) {
 	}
 	defer tok.Close()
 
-	// 1. Verify integrity SID is Medium (S-1-16-8192).
-	var needed uint32
-	_ = windows.GetTokenInformation(tok, windows.TokenIntegrityLevel, nil, 0, &needed)
-	buf := make([]byte, needed)
-	if err := windows.GetTokenInformation(tok, windows.TokenIntegrityLevel, &buf[0], needed, &needed); err != nil {
-		t.Fatalf("GetTokenInformation(TokenIntegrityLevel) failed: %v", err)
-	}
-	tml := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0]))
-	if got := tml.Label.Sid.String(); got != "S-1-16-8192" {
-		t.Fatalf("expected Medium integrity S-1-16-8192, got %s", got)
-	}
+	// 1. Verify integrity is at most Medium (high -> Medium, lower preserved).
+	assertTokenIntegrityAtMostMedium(t, tok)
 
 	// 2. Verify Administrators SID is deny-only / disabled in token.
 	adminSID, _ := windows.StringToSid("S-1-5-32-544")
@@ -52,21 +71,23 @@ func TestBuildAndApplyRestrictedToken(t *testing.T) {
 	createProtectedTestDir(t, ownerOnlyDir, false)
 
 	allowedFile := filepath.Join(jobDir, "ok.txt")
-	cmdOK := exec.Command("cmd.exe", "/c", "echo ok > "+allowedFile)
+	cmdOK := exec.Command("cmd.exe", "/c", "echo ok > ok.txt")
+	cmdOK.Dir = jobDir
 	cleanupOK, err := ApplyRestrictedToken(cmdOK)
 	if err != nil {
 		t.Fatalf("ApplyRestrictedToken failed: %v", err)
 	}
 	defer cleanupOK()
-	if out, err := cmdOK.CombinedOutput(); err != nil {
-		t.Fatalf("expected write to jobDir to succeed under restricted token, got %v (%s)", err, string(out))
+	if outOK, errOK := cmdOK.CombinedOutput(); errOK != nil {
+		t.Fatalf("expected write to jobDir to succeed under restricted token, got %v (%s)", errOK, string(outOK))
 	}
 	if _, err := os.Stat(allowedFile); err != nil {
 		t.Fatalf("expected %s to exist: %v", allowedFile, err)
 	}
 
 	deniedFile := filepath.Join(ownerOnlyDir, "nope.txt")
-	cmdDeny := exec.Command("cmd.exe", "/c", "echo nope > "+deniedFile)
+	cmdDeny := exec.Command("cmd.exe", "/c", `echo nope > owner_only\nope.txt`)
+	cmdDeny.Dir = tmp
 	cleanupDeny, err := ApplyRestrictedToken(cmdDeny)
 	if err != nil {
 		t.Fatalf("ApplyRestrictedToken failed: %v", err)

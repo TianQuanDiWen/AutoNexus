@@ -15,6 +15,11 @@ let statusAvailable = false;
 let logConnected = false;
 let logLoadVersion = 0;
 let confirmResolver = null;
+let latestMCPConfig = null;
+let latestRevealedMCPToken = '';
+let mcpDirsDraft = [];
+let mcpAllowedTaskIDsDraft = [];
+let mcpAuditEntries = [];
 const stateLabels = { IDLE: '待命', PREPARE: '准备中', RUNNING: '运行中', COOLING: '冷却中', STOPPING: '正在停止', WAITING_SCHEDULE: '等待执行时间' };
 
 function escapeHtml(str) {
@@ -663,6 +668,306 @@ function closeSettingsModal() {
   document.getElementById('settingsModal').style.display = 'none';
 };
 
+async function openMCPModal() {
+  document.getElementById('mcpModal').style.display = 'flex';
+  await Promise.all([loadMCPConfig(), loadMCPAudit()]);
+}
+function closeMCPModal() {
+  document.getElementById('mcpModal').style.display = 'none';
+}
+
+async function loadMCPConfig() {
+  try {
+    const data = await requestAPI('/api/v1/mcp/config');
+    latestMCPConfig = data;
+    mcpDirsDraft = Array.isArray(data.directories) ? data.directories.map(d => ({ path: d.path, mode: d.mode || 'ro' })) : [];
+    mcpAllowedTaskIDsDraft = Array.isArray(data.allowed_task_ids) ? [...data.allowed_task_ids] : [];
+    renderMCPConfig();
+  } catch (error) {
+    notifyUser(error.message || '加载 MCP 配置失败', true);
+  }
+}
+
+function renderMCPConfig() {
+  const data = latestMCPConfig;
+  if (!data) return;
+  document.getElementById('chkMCPEnabled').checked = !!data.enabled;
+  document.getElementById('selMCPAccessScope').value = data.access_scope || 'lan';
+  renderMCPAccessScope();
+  document.getElementById('selMCPPermissionLevel').value = data.permission_level || 'L0';
+  document.getElementById('inpMCPDeviceName').value = data.device_name || '';
+
+  const tokStatus = document.getElementById('mcpTokenStatus');
+  if (tokStatus) {
+    tokStatus.textContent = data.token_set
+      ? `已配置令牌 · 设备标识: ${data.effective_device || data.device_name || '本机'}`
+      : '尚未生成令牌（首次开启 MCP 时将自动生成）';
+  }
+  const btnRevoke = document.getElementById('btnRevokeMCPToken');
+  if (btnRevoke) btnRevoke.disabled = !data.token_set;
+  document.getElementById('btnCopyMCPToken').disabled = !latestRevealedMCPToken;
+
+  const revealBox = document.getElementById('mcpTokenRevealBox');
+  const plainEl = document.getElementById('mcpTokenPlain');
+  if (revealBox && plainEl) {
+    if (latestRevealedMCPToken) {
+      revealBox.style.display = 'block';
+      plainEl.textContent = latestRevealedMCPToken;
+    } else {
+      revealBox.style.display = 'none';
+      plainEl.textContent = '';
+    }
+  }
+  renderMCPDirs();
+  renderMCPTasks();
+}
+
+function renderMCPAccessScope() {
+  const scope = document.getElementById('selMCPAccessScope').value;
+  const descriptions = {
+    local: '仅允许本机程序访问',
+    lan: '允许局域网设备及路由器反向代理访问',
+    remote: '允许持有效令牌的客户端访问。请通过 HTTPS 反代或加密网络接入。',
+  };
+  document.getElementById('mcpAccessScopeHelp').textContent = descriptions[scope];
+}
+
+function renderMCPDirs() {
+  const list = document.getElementById('mcpDirsList');
+  if (!list) return;
+  list.replaceChildren();
+  if (!mcpDirsDraft.length) {
+    const empty = document.createElement('div');
+    empty.className = 'mcp-sub';
+    empty.textContent = '尚未添加授权目录；未授权目录下不允许 AI 读取或执行文件。';
+    list.appendChild(empty);
+    return;
+  }
+  mcpDirsDraft.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = 'mcp-dir-row';
+
+    const pathSpan = document.createElement('span');
+    pathSpan.className = 'mcp-dir-path';
+    pathSpan.textContent = item.path;
+
+    const sel = document.createElement('select');
+    sel.className = 'form-input';
+    sel.style.width = '88px';
+    sel.style.padding = '3px 6px';
+    sel.append(new Option('只读 ro', 'ro'), new Option('读写 rw', 'rw'));
+    sel.value = item.mode === 'rw' ? 'rw' : 'ro';
+    sel.onchange = () => { mcpDirsDraft[idx].mode = sel.value; };
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-secondary btn-sm';
+    del.textContent = '移除';
+    del.onclick = () => removeMCPDirectory(idx);
+
+    row.append(pathSpan, sel, del);
+    list.appendChild(row);
+  });
+}
+
+function renderMCPTasks() {
+  const list = document.getElementById('mcpTasksList');
+  if (!list) return;
+  list.replaceChildren();
+  if (!Array.isArray(cachedTasks) || !cachedTasks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'mcp-sub';
+    empty.textContent = '暂无本地任务';
+    list.appendChild(empty);
+    return;
+  }
+  const selected = new Set(mcpAllowedTaskIDsDraft);
+  cachedTasks.forEach(task => {
+    const row = document.createElement('label');
+    row.className = 'mcp-dir-row';
+    row.style.cursor = 'pointer';
+    const left = document.createElement('span');
+    left.className = 'mcp-dir-path';
+    left.textContent = `${task.name || task.id} (${task.id})`;
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = selected.has(task.id);
+    chk.onchange = () => {
+      if (chk.checked) {
+        if (!mcpAllowedTaskIDsDraft.includes(task.id)) mcpAllowedTaskIDsDraft.push(task.id);
+      } else {
+        mcpAllowedTaskIDsDraft = mcpAllowedTaskIDsDraft.filter(id => id !== task.id);
+      }
+    };
+    row.append(left, chk);
+    list.appendChild(row);
+  });
+}
+
+function addMCPDirectory(dirPath, mode = 'ro') {
+  const clean = String(dirPath || '').trim();
+  if (!clean) return;
+  const exists = mcpDirsDraft.findIndex(d => d.path === clean);
+  if (exists >= 0) {
+    mcpDirsDraft[exists].mode = mode === 'rw' ? 'rw' : mcpDirsDraft[exists].mode;
+  } else {
+    mcpDirsDraft.push({ path: clean, mode: mode === 'rw' ? 'rw' : 'ro' });
+  }
+  renderMCPDirs();
+}
+
+function removeMCPDirectory(index) {
+  mcpDirsDraft.splice(index, 1);
+  renderMCPDirs();
+}
+
+function browseAddMCPDir() {
+  if (typeof openFileBrowser === 'function') {
+    openFileBrowser('dir', dir => addMCPDirectory(dir, 'ro'));
+  }
+}
+
+async function saveMCPConfig() {
+  const btn = document.getElementById('btnSaveMCPConfig');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {
+      enabled: !!document.getElementById('chkMCPEnabled').checked,
+      access_scope: document.getElementById('selMCPAccessScope').value,
+      permission_level: document.getElementById('selMCPPermissionLevel').value || 'L0',
+      device_name: (document.getElementById('inpMCPDeviceName').value || '').trim(),
+      directories: mcpDirsDraft.map(d => ({ path: d.path, mode: d.mode === 'rw' ? 'rw' : 'ro' })),
+      allowed_task_ids: [...mcpAllowedTaskIDsDraft],
+    };
+    const res = await requestAPI('/api/v1/mcp/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    latestMCPConfig = res;
+    if (res.generated_token) latestRevealedMCPToken = res.generated_token;
+    mcpDirsDraft = Array.isArray(res.directories) ? res.directories.map(d => ({ path: d.path, mode: d.mode || 'ro' })) : [];
+    mcpAllowedTaskIDsDraft = Array.isArray(res.allowed_task_ids) ? [...res.allowed_task_ids] : [];
+    renderMCPConfig();
+    notifyUser(res.generated_token ? 'MCP 已开启并生成访问令牌' : 'MCP 配置已保存');
+  } catch (error) {
+    notifyUser(error.message || '保存 MCP 配置失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function rotateMCPToken() {
+  if (latestMCPConfig && latestMCPConfig.token_set) {
+    if (!(await confirmAction('轮换 MCP 令牌后，旧令牌会立即失效，确定继续？'))) return;
+  }
+  try {
+    const res = await requestAPI('/api/v1/mcp/token/rotate', { method: 'POST' });
+    latestMCPConfig = res;
+    latestRevealedMCPToken = res.generated_token || '';
+    renderMCPConfig();
+    notifyUser('已生成新的 MCP 访问令牌');
+  } catch (error) {
+    notifyUser(error.message || '生成令牌失败', true);
+  }
+}
+
+async function revokeMCPToken() {
+  if (!(await confirmAction('吊销令牌会立即关闭 MCP 服务，确定吊销？'))) return;
+  try {
+    const res = await requestAPI('/api/v1/mcp/token/revoke', { method: 'POST' });
+    latestMCPConfig = res;
+    latestRevealedMCPToken = '';
+    renderMCPConfig();
+    notifyUser('已吊销 MCP 令牌并关闭 MCP 服务');
+  } catch (error) {
+    notifyUser(error.message || '吊销失败', true);
+  }
+}
+
+async function copyMCPToken() {
+  if (!latestRevealedMCPToken) return;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(latestRevealedMCPToken);
+      notifyUser('已复制 MCP 令牌');
+      return;
+    }
+  } catch (e) {}
+  notifyUser('无法自动复制，请手动复制显示的令牌', true);
+}
+
+async function loadMCPAudit() {
+  const decision = (document.getElementById('selMCPAuditDecision')?.value) || '';
+  const query = (document.getElementById('inpMCPAuditQuery')?.value || '').trim();
+  const params = new URLSearchParams({ limit: '100' });
+  if (decision) params.set('decision', decision);
+  if (query) params.set('q', query);
+  try {
+    const res = await requestAPI('/api/v1/mcp/audit?' + params.toString());
+    mcpAuditEntries = Array.isArray(res.entries) ? res.entries : [];
+    renderMCPAudit();
+  } catch (error) {
+    notifyUser(error.message || '加载审计日志失败', true);
+  }
+}
+
+function renderMCPAudit() {
+  const list = document.getElementById('mcpAuditList');
+  if (!list) return;
+  list.replaceChildren();
+  if (!mcpAuditEntries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'mcp-sub';
+    empty.textContent = '暂无匹配的 MCP 调用审计记录';
+    list.appendChild(empty);
+    return;
+  }
+  const decisionLabels = { allowed: '允许', denied: '拒绝', auth_failed: '鉴权失败' };
+  mcpAuditEntries.forEach(entry => {
+    const row = document.createElement('div');
+    row.className = `mcp-item${entry.decision !== 'allowed' || !entry.success ? ' fail' : ''}`;
+
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;justify-content:space-between;gap:8px;font-weight:600;';
+    const left = document.createElement('span');
+    left.textContent = `${entry.tool || '-'}${entry.action ? ` (${entry.action})` : ''} · ${entry.permission_level || '-'}`;
+    const right = document.createElement('span');
+    right.className = 'meta-tag';
+    right.textContent = `${decisionLabels[entry.decision] || entry.decision}${entry.duration_ms ? ` · ${entry.duration_ms}ms` : ''}`;
+    head.append(left, right);
+
+    const metaLine = document.createElement('div');
+    metaLine.className = 'mcp-sub';
+    metaLine.textContent = `${entry.timestamp || ''} · ${entry.remote_addr || '-'}`;
+
+    const summary = document.createElement('div');
+    summary.className = 'mcp-sub';
+    summary.textContent = entry.deny_reason || entry.error || entry.target || '';
+
+    const details = document.createElement('details');
+    const sum = document.createElement('summary');
+    sum.textContent = '元数据';
+    sum.style.cursor = 'pointer';
+    const pre = document.createElement('pre');
+    pre.className = 'mcp-audit-detail';
+    pre.textContent = JSON.stringify({
+      action: entry.action || undefined,
+      target: entry.target || undefined,
+      bytes: entry.bytes || undefined,
+      task_id: entry.task_id || undefined,
+      exit_code: entry.exit_code,
+      error: entry.error || undefined,
+    }, null, 2);
+    details.append(sum, pre);
+
+    row.append(head, metaLine);
+    if (summary.textContent) row.appendChild(summary);
+    row.appendChild(details);
+    list.appendChild(row);
+  });
+}
+
 async function updateLANAccess() {
   const chk = document.getElementById('chkLANAccess');
   chk.disabled = true;
@@ -728,7 +1033,6 @@ function openTaskModal(task = null) {
     document.getElementById('taskExeInput').value = task.executable || '';
     document.getElementById('taskArgsInput').value = formatCommandLine(task.args);
     document.getElementById('taskDirInput').value = task.working_dir || '';
-    document.getElementById('taskGamesInput').value = (task.game_process_names || []).join(', ');
     document.getElementById('taskTimeoutInput').value = task.timeout_seconds ?? 1800;
     document.getElementById('taskNoLogInput').value = task.no_log_timeout_seconds ?? 0;
     document.getElementById('taskCooldownInput').value = task.cooldown_seconds ?? 5;
@@ -742,7 +1046,6 @@ function openTaskModal(task = null) {
     document.getElementById('taskExeInput').value = '';
     document.getElementById('taskArgsInput').value = '';
     document.getElementById('taskDirInput').value = '';
-    document.getElementById('taskGamesInput').value = '';
     document.getElementById('taskTimeoutInput').value = 1800;
     document.getElementById('taskNoLogInput').value = 0;
     document.getElementById('taskCooldownInput').value = 5;
@@ -781,8 +1084,6 @@ async function saveTaskFromModal() {
   const mode = document.getElementById('taskEditMode').value;
   const id = document.getElementById('taskIdInput').value.trim();
   const dir = document.getElementById('taskDirInput').value.trim();
-  const gamesRaw = document.getElementById('taskGamesInput').value;
-  const games = gamesRaw ? gamesRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean) : [];
   const timeout = parseInt(document.getElementById('taskTimeoutInput').value, 10);
   const noLog = parseInt(document.getElementById('taskNoLogInput').value, 10);
   const cooldown = parseInt(document.getElementById('taskCooldownInput').value, 10);
@@ -823,7 +1124,6 @@ async function saveTaskFromModal() {
     executable: exe.value.trim(),
     args: args,
     working_dir: dir,
-    game_process_names: games,
     timeout_seconds: isNaN(timeout) ? 1800 : timeout,
     no_log_timeout_seconds: isNaN(noLog) ? 0 : noLog,
     cooldown_seconds: isNaN(cooldown) ? 5 : cooldown,
@@ -1339,7 +1639,7 @@ window.addEventListener('DOMContentLoaded',()=>{
   });
   document.addEventListener('keydown',event=>{
     if(event.key!=='Escape') return;
-    for(const [id,close] of [['confirmModal',()=>finishConfirmation(false)],['settingsModal',closeSettingsModal],['fileBrowserModal',closeFileBrowser],['maaConfigModal',closeMAAConfigModal],['taskModal',closeTaskModal]]) {
+    for(const [id,close] of [['confirmModal',()=>finishConfirmation(false)],['fileBrowserModal',closeFileBrowser],['settingsModal',closeSettingsModal],['mcpModal',closeMCPModal],['maaConfigModal',closeMAAConfigModal],['taskModal',closeTaskModal]]) {
       if(document.getElementById(id).style.display==='flex') { close();break; }
     }
   });
@@ -1353,12 +1653,12 @@ window.addEventListener('DOMContentLoaded',()=>{
   });
   // Keep keyboard focus in the top dialog, including the nested file browser.
   let priorFocus = null;
-  const modalOrder = ['taskModal','maaConfigModal','fileBrowserModal','settingsModal','confirmModal'];
+  const modalOrder = ['taskModal','maaConfigModal','mcpModal','fileBrowserModal','settingsModal','confirmModal'];
   function activeModal() { return modalOrder.map(id=>document.getElementById(id)).filter(modal=>modal.style.display==='flex').pop(); }
   modalOrder.forEach(id=>{
     const modal = document.getElementById(id);
     modal.setAttribute('role','dialog'); modal.setAttribute('aria-modal','true');
-    modal.setAttribute('aria-label',id==='confirmModal'?'确认操作':id==='settingsModal'?'设置':id==='fileBrowserModal'?'选择文件或目录':id==='maaConfigModal'?'自动化配置':'任务配置');
+    modal.setAttribute('aria-label',id==='confirmModal'?'确认操作':id==='settingsModal'?'设置':id==='mcpModal'?'AI / MCP 通用接入':id==='fileBrowserModal'?'选择文件或目录':id==='maaConfigModal'?'自动化配置':'任务配置');
     new MutationObserver(()=>{
       const active = activeModal();
       document.querySelector('main').inert = !!active;

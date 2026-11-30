@@ -4,9 +4,12 @@ package procjob
 
 import (
 	"os"
+	"os/exec"
 	"sync"
 	"syscall"
 )
+
+func HideConsole(_ *exec.Cmd) {}
 
 type fallbackJob struct {
 	mu   sync.Mutex

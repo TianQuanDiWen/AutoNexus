@@ -18,6 +18,7 @@ import (
 	"autonexus/internal/desktop"
 	"autonexus/internal/engine"
 	"autonexus/internal/executor"
+	"autonexus/internal/mcpserver"
 	"autonexus/internal/server"
 )
 
@@ -73,6 +74,7 @@ func run() error {
 		runner := executor.NewRunner(broadcaster)
 		eng = engine.NewEngine(cfgMgr, runner, broadcaster)
 		srv = server.NewServer(cfgMgr, eng, broadcaster)
+		srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger("")))
 		return nil
 	})
 	if err != nil {

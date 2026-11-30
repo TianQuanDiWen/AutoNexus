@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -436,5 +437,158 @@ func TestUpdateSettingsRollbackOnSaveFailure(t *testing.T) {
 	}
 	if got := reloaded.Get().AuthToken; !IsHashedAuthToken(got) || !VerifyAuthToken(got, "new-pass-2") {
 		t.Fatalf("Expected persisted hashed token for new-pass-2, got %q", got)
+	}
+}
+
+func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := NewManager(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	absDir := t.TempDir()
+	// 1. 无效权限等级/相对路径/权限模式均被拒绝
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{PermissionLevel: "L9"}); err == nil {
+		t.Fatal("expected error for invalid permission level")
+	}
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{PermissionLevel: "L0", Directories: []MCPDirPolicy{{Path: "relative/dir", Mode: "ro"}}}); err == nil {
+		t.Fatal("expected error for relative directory")
+	}
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{PermissionLevel: "L0", Directories: []MCPDirPolicy{{Path: absDir, Mode: "admin"}}}); err == nil {
+		t.Fatal("expected error for invalid directory mode")
+	}
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{
+		PermissionLevel: "L1",
+		Directories: []MCPDirPolicy{
+			{Path: absDir, Mode: "rw"},
+			{Path: filepath.Join(absDir, "readonly_sub"), Mode: "ro"},
+		},
+	}); err == nil {
+		t.Fatal("expected error when rw directory covers an ro subdirectory")
+	}
+
+	// 2. 开启 MCP 且尚无令牌时，自动生成令牌并持久化哈希
+	plain, err := mgr.UpdateMCP(MCPUpdateInput{
+		Enabled:         true,
+		DeviceName:      "workstation-1",
+		PermissionLevel: "L3",
+		Directories:     []MCPDirPolicy{{Path: absDir, Mode: "rw"}},
+		AllowedTaskIDs:  []string{"t1", "t1", "t2"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateMCP failed: %v", err)
+	}
+	if plain == "" {
+		t.Fatal("expected UpdateMCP to auto-generate MCP token on first enable")
+	}
+	cfg := mgr.Get().MCP
+	if !cfg.Enabled || cfg.PermissionLevel != "L3" || !VerifyMCPToken(cfg.TokenHash, plain) || len(cfg.AllowedTaskIDs) != 2 {
+		t.Fatalf("unexpected saved MCP config: %+v", cfg)
+	}
+
+	// 3. 再次更新不改变已有 TokenHash
+	secondPlain, err := mgr.UpdateMCP(MCPUpdateInput{
+		Enabled:         true,
+		PermissionLevel: "L2",
+		Directories:     []MCPDirPolicy{{Path: absDir, Mode: "ro"}},
+	})
+	if err != nil || secondPlain != "" {
+		t.Fatalf("expected UpdateMCP to preserve existing token, got plain=%q err=%v", secondPlain, err)
+	}
+	if !VerifyMCPToken(mgr.Get().MCP.TokenHash, plain) {
+		t.Fatal("existing MCP token should remain valid after config update")
+	}
+
+	// 4. 轮换与吊销令牌
+	rotated, err := mgr.RotateMCPToken()
+	if err != nil || rotated == "" || rotated == plain {
+		t.Fatalf("RotateMCPToken failed: rotated=%q err=%v", rotated, err)
+	}
+	if VerifyMCPToken(mgr.Get().MCP.TokenHash, plain) || !VerifyMCPToken(mgr.Get().MCP.TokenHash, rotated) {
+		t.Fatal("expected rotated token to invalidate old token")
+	}
+	if err := mgr.RevokeMCPToken(); err != nil {
+		t.Fatalf("RevokeMCPToken failed: %v", err)
+	}
+	if cur := mgr.Get().MCP; cur.Enabled || cur.TokenHash != "" {
+		t.Fatalf("expected RevokeMCPToken to disable MCP and clear TokenHash, got %+v", cur)
+	}
+}
+
+func TestMCPAccessScopePersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"mcp":{"enabled":false,"remote_url":"https://mcp.example.com/mcp"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.Get().MCP.AccessScope; got != MCPAccessLAN {
+		t.Fatalf("legacy config defaults to %q, want %q", got, MCPAccessLAN)
+	}
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{AccessScope: "public"}); err == nil {
+		t.Fatal("expected invalid access scope to be rejected")
+	}
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{AccessScope: MCPAccessRemote}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.UpdateMCP(MCPUpdateInput{PermissionLevel: "L1"}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err = NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.Get().MCP.AccessScope; got != MCPAccessRemote {
+		t.Fatalf("expected remote access scope to survive reload, got %q", got)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(saved, []byte(`"remote_url"`)) {
+		t.Fatal("expected obsolete client address to be omitted on save")
+	}
+}
+
+func TestUpdateTaskFieldsPreservesRunStatsAndRollsBack(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := NewManager(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AddTask(&TaskConfig{ID: "t_inc", Name: "Orig", Executable: "cmd.exe", TimeoutSeconds: 30}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.UpdateTaskRunStats("t_inc", "2026-11-29 12:00:00", "5s", true, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.UpdateTaskFields("t_inc", func(task *TaskConfig) error {
+		task.TimeoutSeconds = 90
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := mgr.Get().Tasks[0]
+	if got.TimeoutSeconds != 90 || got.LastStartTime != "2026-11-29 12:00:00" || got.LastSuccess == nil || !*got.LastSuccess {
+		t.Fatalf("UpdateTaskFields failed to preserve run stats or apply change: %+v", got)
+	}
+
+	if err := os.Chmod(cfgPath, 0444); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(cfgPath, 0644) }()
+
+	if err := mgr.UpdateTaskFields("t_inc", func(task *TaskConfig) error {
+		task.TimeoutSeconds = 999
+		return nil
+	}); err == nil {
+		t.Fatal("expected UpdateTaskFields to fail on read-only config file")
+	}
+	if got := mgr.Get().Tasks[0]; got.TimeoutSeconds != 90 {
+		t.Fatalf("expected memory rollback to TimeoutSeconds=90, got %d", got.TimeoutSeconds)
 	}
 }

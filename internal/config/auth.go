@@ -81,3 +81,40 @@ func VerifyAuthToken(stored, candidate string) bool {
 	}
 	return subtle.ConstantTimeCompare(dk, expectedDK) == 1
 }
+
+const (
+	mcpTokenPrefix     = "anx_mcp_"
+	mcpTokenHashPrefix = "sha256$"
+)
+
+// GenerateMCPToken 生成 256-bit 高熵随机 MCP 访问令牌及对应的 SHA-256 存储哈希。
+func GenerateMCPToken() (plain, hash string, err error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("generate mcp token failed: %w", err)
+	}
+	plain = mcpTokenPrefix + hex.EncodeToString(raw)
+	return plain, HashMCPToken(plain), nil
+}
+
+// HashMCPToken 对高熵 MCP 令牌做 SHA-256 哈希，便于高频 API 调用的常量时间校验。
+func HashMCPToken(plain string) string {
+	if plain == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(plain))
+	return mcpTokenHashPrefix + hex.EncodeToString(sum[:])
+}
+
+// VerifyMCPToken 校验候选 MCP 令牌是否与落盘哈希匹配。
+func VerifyMCPToken(storedHash, candidate string) bool {
+	if storedHash == "" || candidate == "" || !strings.HasPrefix(storedHash, mcpTokenHashPrefix) {
+		return false
+	}
+	expected, err := hex.DecodeString(strings.TrimPrefix(storedHash, mcpTokenHashPrefix))
+	if err != nil || len(expected) != sha256.Size {
+		return false
+	}
+	got := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(got[:], expected) == 1
+}

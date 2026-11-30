@@ -77,7 +77,9 @@ type Engine struct {
 	runner      *executor.Runner
 	broadcaster *executor.Broadcaster
 
-	lastResults []*executor.TaskResult
+	lastResults      []*executor.TaskResult
+	transientCancels map[string]context.CancelFunc
+	transientWg      sync.WaitGroup
 
 	scheduleReloadChan    chan struct{}
 	stopSchedulerChan     chan struct{}
@@ -93,6 +95,7 @@ func NewEngine(cfgMgr *config.Manager, runner *executor.Runner, b *executor.Broa
 		runner:                runner,
 		broadcaster:           b,
 		lastResults:           make([]*executor.TaskResult, 0),
+		transientCancels:      make(map[string]context.CancelFunc),
 		skipWaitChan:          make(chan struct{}, 1),
 		scheduleReloadChan:    make(chan struct{}, 1),
 		stopSchedulerChan:     make(chan struct{}),
@@ -112,14 +115,18 @@ func (e *Engine) NotifyScheduleChanged() {
 	}
 }
 
-// Close 停止后台调度器并中止当前任务（幂等）
+// Close 停止后台调度器、中止队列并等待所有临时命令清理（幂等）。
 func (e *Engine) Close() {
 	e.mu.Lock()
 	if !e.isClosedLocked() && e.stopSchedulerChan != nil {
 		close(e.stopSchedulerChan)
 	}
+	for _, cancel := range e.transientCancels {
+		cancel()
+	}
 	e.mu.Unlock()
 	_ = e.StopQueue()
+	e.transientWg.Wait()
 }
 
 func (e *Engine) isClosedLocked() bool {
@@ -278,7 +285,7 @@ func (e *Engine) RunSingleTask(taskID string) error {
 	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf(">>> 独立执行单个任务: %s", targetTask.Name))
 
 	go func() {
-		defer e.finishRun(nil, "================ 单项任务执行完毕，回到待命状态 ================")
+		defer e.finishRun("================ 单项任务执行完毕，回到待命状态 ================")
 
 		e.executeOneTask(ctx, targetTask, 0, 1)
 	}()
@@ -286,13 +293,10 @@ func (e *Engine) RunSingleTask(taskID string) error {
 	return nil
 }
 
-// finishRun 统一清理一次队列、单项或临时任务结束后的引擎状态并唤醒休眠抑制。
-func (e *Engine) finishRun(appendResult *executor.TaskResult, doneLog string) {
+// finishRun 清理队列或单项任务的调度状态并解除休眠抑制。
+func (e *Engine) finishRun(doneLog string) {
 	AllowSleep()
 	e.mu.Lock()
-	if appendResult != nil {
-		e.lastResults = append(e.lastResults, appendResult)
-	}
 	e.state = StateIdle
 	e.currentTaskID = ""
 	e.currentTaskName = ""
@@ -306,103 +310,6 @@ func (e *Engine) finishRun(appendResult *executor.TaskResult, doneLog string) {
 	e.cancelFunc = nil
 	e.mu.Unlock()
 	e.broadcaster.EmitSystemLog("SCHEDULER", doneLog)
-}
-
-// RunTransient 在独占互斥锁下执行一次性受控临时任务，不写入 config.json 持久任务列表或统计。
-func (e *Engine) RunTransient(task *config.TaskConfig, onDone func(*executor.TaskResult)) error {
-	if task == nil {
-		return fmt.Errorf("临时任务配置不能为空")
-	}
-
-	e.mu.Lock()
-	if err := e.checkCanStartLocked("无法启动临时任务"); err != nil {
-		e.mu.Unlock()
-		return err
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e.cancelFunc = cancel
-	e.state = StatePrepare
-	e.currentTaskID = task.ID
-	e.currentTaskName = task.Name
-	e.currentTaskIndex = 1
-	e.totalStartTime = time.Now()
-	e.totalElapsedSeconds = 0
-	e.cooldownRemaining = 0
-	e.scheduleWaitRemaining = 0
-	e.scheduleWaitTarget = ""
-	e.lastResults = make([]*executor.TaskResult, 0)
-	e.mu.Unlock()
-
-	PreventSleep()
-	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf(">>> 启动受控临时任务: %s (%s)", task.Name, task.ID))
-
-	go func() {
-		var res *executor.TaskResult
-		defer func() {
-			e.finishRun(res, "================ 临时任务执行完毕，回到待命状态 ================")
-			if onDone != nil {
-				onDone(res)
-			}
-		}()
-
-		startTime := time.Now()
-		e.mu.Lock()
-		if ctx.Err() != nil || e.state == StateStopping || e.isClosedLocked() {
-			e.mu.Unlock()
-			res = &executor.TaskResult{
-				TaskID:   task.ID,
-				Success:  false,
-				ErrorMsg: "任务已在启动前取消",
-			}
-			return
-		}
-		e.state = StateRunning
-		e.taskStartTime = startTime
-		e.mu.Unlock()
-
-		res = e.runner.Run(ctx, task)
-
-		if task.CooldownSeconds > 0 && ctx.Err() == nil {
-			e.mu.Lock()
-			e.state = StateCooling
-			e.cooldownRemaining = task.CooldownSeconds
-			e.mu.Unlock()
-
-			e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("进入临时任务冷却缓冲 (%d 秒)，等待显存与系统句柄释放...", task.CooldownSeconds))
-			for c := task.CooldownSeconds; c > 0; c-- {
-				e.mu.Lock()
-				e.cooldownRemaining = c
-				e.mu.Unlock()
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(1 * time.Second):
-				}
-			}
-		}
-	}()
-
-	return nil
-}
-
-// CancelIfCurrent 仅当当前正在运行或冷却中的任务 ID 与给定 ID 一致时才触发中止，避免误杀其他任务。
-func (e *Engine) CancelIfCurrent(taskID string) bool {
-	if taskID == "" {
-		return false
-	}
-	e.mu.Lock()
-	if e.state == StateIdle || e.currentTaskID != taskID || e.cancelFunc == nil {
-		e.mu.Unlock()
-		return false
-	}
-	e.state = StateStopping
-	cancel := e.cancelFunc
-	e.mu.Unlock()
-
-	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("!!! 收到指定任务 [%s] 取消指令，正在终止进程树...", taskID))
-	cancel()
-	return true
 }
 
 // StopQueue 急停当前任务与中断后续所有队列
@@ -426,7 +333,7 @@ func (e *Engine) StopQueue() error {
 
 // runQueueLoop 串行执行队列循环
 func (e *Engine) runQueueLoop(ctx context.Context, force bool) {
-	defer e.finishRun(nil, "================ 队列全部完成，系统已就绪 ================")
+	defer e.finishRun("================ 队列全部完成，系统已就绪 ================")
 
 	cfg := e.configMgr.Get()
 	total := len(cfg.Tasks)

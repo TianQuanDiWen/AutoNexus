@@ -21,16 +21,16 @@ import (
 
 // Config 桌面窗口与系统托盘初始化配置
 type Config struct {
-	Title       string        // 窗口标题
-	URL         string        // 本地访问地址
-	OnLANURL    func() string // 返回当前局域网访问地址，未开启局域网时返回空串；托盘菜单按其返回值实时显隐
-	Width       uint          // 初始宽度
-	Height      uint          // 初始高度
-	Debug       bool          // 是否启用开发者工具
+	Title        string        // 窗口标题
+	URL          string        // 本地访问地址
+	OnLANURL     func() string // 返回当前局域网访问地址，未开启局域网时返回空串；托盘菜单按其返回值实时显隐
+	Width        uint          // 初始宽度
+	Height       uint          // 初始高度
+	Debug        bool          // 是否启用开发者工具
 	Theme        string        // 界面主题: auto(跟随系统)/dark/light
 	SessionToken string        // 进程内随机会话令牌，注入 WebView 内存用于本地认证
-	OnStopQueue  func()        // 托盘菜单“急停所有任务”回调
-	OnExit      func()        // 托盘菜单“彻底退出”回调
+	OnStopQueue  func()        // 托盘菜单“急停日常任务队列”回调
+	OnExit       func()        // 托盘菜单“彻底退出”回调
 }
 
 // App 桌面宿主实例
@@ -243,7 +243,7 @@ func (a *App) showContextMenu() {
 
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 
-	stopPtr, _ := windows.UTF16PtrFromString("🛑  一键急停所有任务")
+	stopPtr, _ := windows.UTF16PtrFromString("🛑  急停日常任务队列")
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_STRING, ID_MENU_STOP_ALL, uintptr(unsafe.Pointer(stopPtr)))
 
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
@@ -271,7 +271,7 @@ func (a *App) showContextMenu() {
 		if a.cfg.OnStopQueue != nil {
 			go a.cfg.OnStopQueue()
 		}
-		a.ShowBalloon("已发送急停指令", "正在终止当前运行的所有任务与自动化排队。")
+		a.ShowBalloon("已请求急停日常任务队列", "正在停止当前日常任务并中止队列。")
 	case ID_MENU_QUIT:
 		a.Exit()
 	}

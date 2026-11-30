@@ -527,14 +527,13 @@ test('updateAuthToken skips localStorage plaintext cache in desktop session and 
     setItem(k, v) { store.set(k, v); },
     removeItem(k) { store.delete(k); },
   };
-  const { context, elements } = workspace(
+  const { context } = workspace(
     async () => ({ ok: true, status: 200, async json() { return { state: 'IDLE' }; } }),
     {
       window: { __autonexusSessionToken: 'mem-session-token', addEventListener() {} },
       localStorage: storage,
     }
   );
-  const input = elements.get('inpAuthToken') || { value: '', disabled: false };
   context.document.getElementById('inpAuthToken').value = 'new-pass-1';
   await context.updateAuthToken();
   assert.equal(store.has('autonexus_token'), false, 'desktop session must not cache plaintext password');
@@ -543,4 +542,54 @@ test('updateAuthToken skips localStorage plaintext cache in desktop session and 
   context.window.__autonexusSessionToken = '';
   await context.updateAuthToken();
   assert.equal(store.get('autonexus_token'), 'browser-pass-2', 'browser session keeps localStorage cache');
+});
+
+test('MCP token copying, directory policy draft, and audit rendering', async () => {
+  const elems = new Map();
+  const copied = [];
+  const makeNode = (tag = 'div') => ({
+    tag, className: '', style: {}, dataset: {}, textContent: '', children: [],
+    append(...kids) { this.children.push(...kids); },
+    appendChild(c) { this.children.push(c); },
+    replaceChildren(...kids) { this.children = [...kids]; },
+    setAttribute(k, v) { this[k] = v; },
+  });
+  const { context } = workspace(undefined, {
+    Option: function(text, value) { return { text, value }; },
+    navigator: { clipboard: { async writeText(value) { copied.push(value); } } },
+    document: {
+      getElementById(id) {
+        if (!elems.has(id)) elems.set(id, makeNode(id));
+        return elems.get(id);
+      },
+      createElement: makeNode,
+    },
+  });
+
+  context.addMCPDirectory('D:\\Projects\\Go\\AutoNexus', 'ro');
+  context.addMCPDirectory('D:\\Projects\\Go\\AutoNexus', 'rw');
+  assert.equal(elems.get('mcpDirsList').children.length, 1);
+
+  vm.runInContext(`latestMCPConfig = {
+    enabled: true, permission_level: 'L2',
+    access_scope: 'remote',
+    device_name: 'dev-pc', effective_device: 'dev-pc',
+    token_set: true, directories: [], allowed_task_ids: []
+  }; latestRevealedMCPToken = 'anx_mcp_once'; renderMCPConfig();`, context);
+  assert.equal(elems.get('mcpTokenRevealBox').style.display, 'block');
+  assert.equal(elems.get('mcpTokenPlain').textContent, 'anx_mcp_once');
+  assert.equal(elems.get('btnCopyMCPToken').disabled, false);
+  await context.copyMCPToken();
+  assert.deepEqual(copied, ['anx_mcp_once']);
+  vm.runInContext(`latestRevealedMCPToken = ''; renderMCPConfig();`, context);
+  assert.equal(elems.get('btnCopyMCPToken').disabled, true);
+  await context.copyMCPToken();
+  assert.deepEqual(copied, ['anx_mcp_once']);
+
+  vm.runInContext(`mcpAuditEntries = [{
+    tool: 'exec_run', action: 'exec', permission_level: 'L2', decision: 'denied',
+    success: false, deny_reason: 'outside directory', target: 'cmd', timestamp: '2026-11-29T07:00:00Z'
+  }]; renderMCPAudit();`, context);
+  assert.equal(elems.get('mcpAuditList').children.length, 1);
+  assert.ok(elems.get('mcpAuditList').children[0].className.includes('fail'));
 });

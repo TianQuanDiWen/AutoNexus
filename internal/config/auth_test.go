@@ -97,3 +97,22 @@ func TestUpdateAuthTokenHashesPrefixLikePassword(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPTokenGenerateAndVerify(t *testing.T) {
+	plain, hash, err := GenerateMCPToken()
+	if err != nil {
+		t.Fatalf("GenerateMCPToken failed: %v", err)
+	}
+	if len(plain) < 40 || hash == plain {
+		t.Fatalf("unexpected generated token/hash: plain=%q hash=%q", plain, hash)
+	}
+	if !VerifyMCPToken(hash, plain) {
+		t.Fatal("expected VerifyMCPToken to accept generated token")
+	}
+	if VerifyMCPToken(hash, plain+"x") || VerifyMCPToken("", plain) || VerifyMCPToken(hash, "") {
+		t.Fatal("expected VerifyMCPToken to reject invalid/empty token")
+	}
+	if VerifyMCPToken("not-sha256", "not-sha256") {
+		t.Fatal("VerifyMCPToken must reject unhashed stored value")
+	}
+}

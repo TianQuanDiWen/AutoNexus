@@ -710,7 +710,24 @@ input[type=checkbox] {
   #taskModal>.modal-card,#maaConfigModal>.modal-card { border-radius:0; padding:20px 16px; }
   .toast-region { bottom:88px; right:16px; }
   .more-menu button { min-height:42px; }
+  .mcp-grid,.mcp-two-cols { grid-template-columns:1fr; }
 }
+.mcp-modal-card { max-width:980px!important; width:96%; }
+.mcp-grid { display:grid; grid-template-columns:1.1fr .9fr; gap:14px; max-height:74vh; overflow-y:auto; }
+.mcp-card { background:var(--inset-bg); border:1px solid var(--card-border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; min-width:0; }
+.mcp-row-between { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:6px 0; border-bottom:1px solid var(--card-border); }
+.mcp-sub { display:block; font-size:12px; color:var(--text-muted); line-height:1.4; }
+.mcp-two-cols { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+.mcp-section-box { background:var(--card-bg); border:1px solid var(--card-border); border-radius:8px; padding:10px; display:flex; flex-direction:column; gap:8px; }
+.mcp-token-box { background:var(--inset-bg); border:1px dashed var(--card-border); border-radius:6px; padding:8px; }
+.mcp-code { display:block; font-size:11.5px; word-break:break-all; user-select:all; margin-top:4px; }
+.mcp-list { display:flex; flex-direction:column; gap:6px; overflow-y:auto; }
+.mcp-audit-list { max-height:430px; }
+.mcp-item { background:var(--card-bg); border:1px solid var(--card-border); border-radius:8px; padding:8px 10px; font-size:12px; display:flex; flex-direction:column; gap:4px; }
+.mcp-item.fail { border-color:var(--toast-err-border); }
+.mcp-dir-row { display:flex; align-items:center; justify-content:space-between; gap:8px; background:var(--inset-bg); border:1px solid var(--card-border); border-radius:6px; padding:6px 8px; font-size:12px; }
+.mcp-dir-path { flex:1; word-break:break-all; }
+.mcp-audit-detail { font-size:11px; color:var(--text-muted); white-space:pre-wrap; word-break:break-all; margin:4px 0 0; }
 @media(prefers-reduced-motion:reduce) {
   *,*::before,*::after { animation:none!important; transition:none!important; }
 }

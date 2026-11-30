@@ -232,6 +232,9 @@ func TestRepeatedSessionUsesDistinctFiles(t *testing.T) {
 	old, _ := filepath.Glob(filepath.Join(b.logDir, "same.session-*.log"))
 	time.Sleep(time.Millisecond)
 	b.StartTaskSession("same")
+	b.StartTaskSessionWithOptions("transient", false)
+	b.Broadcast(LogEntry{TaskID: "transient", Message: "memory only"})
+	b.EndTaskSession("transient")
 	b.Broadcast(LogEntry{TaskID: "same", Message: "new"})
 	b.EndTaskSession("same")
 	// 模拟旧会话延迟写入，恢复时不能依据文件修改时间选择会话。
@@ -380,5 +383,44 @@ func TestTaskMirrorEnforcesExactMaxBytesLimit(t *testing.T) {
 	}
 	if len(smallData) > smallLimit {
 		t.Fatalf("small mirror exceeded limit %d bytes: got %d", smallLimit, len(smallData))
+	}
+}
+
+func TestRunnerSkipsZoneIdentifierForRestrictedOrMCPTasks(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Zone.Identifier ADS check is Windows-only")
+	}
+	b := NewBroadcaster(10)
+	runner := NewRunner(b)
+
+	for _, tc := range []struct {
+		name string
+		task config.TaskConfig
+	}{
+		{
+			name: "SkipFileLog",
+			task: config.TaskConfig{ID: "ads_mcp", Name: "MCP", SkipFileLog: true},
+		},
+		{
+			name: "RestrictedToken",
+			task: config.TaskConfig{ID: "ads_rst", Name: "Rst", RestrictedToken: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exePath := filepath.Join(t.TempDir(), "not_executable.dat")
+			if err := os.WriteFile(exePath, []byte("payload"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			adsPath := exePath + ":Zone.Identifier"
+			if err := os.WriteFile(adsPath, []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			task := tc.task
+			task.Executable = exePath
+			_ = runner.Run(context.Background(), &task)
+			if _, err := os.Stat(adsPath); err != nil {
+				t.Fatalf("expected %s to remain untouched for %s, got stat err: %v", adsPath, tc.name, err)
+			}
+		})
 	}
 }

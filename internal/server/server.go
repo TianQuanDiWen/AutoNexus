@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"autonexus/internal/engine"
 	"autonexus/internal/executor"
 	"autonexus/internal/maa"
+	"autonexus/internal/mcpserver"
 )
 
 //go:embed web/index.html
@@ -40,6 +42,7 @@ type Server struct {
 	configMgr    *config.Manager
 	engine       *engine.Engine
 	broadcaster  *executor.Broadcaster
+	mcpSvc       *mcpserver.Service
 	mux          *http.ServeMux
 	sessionToken string // 桌面 WebView2 进程内随机会话令牌，不落盘
 	authMu       sync.Mutex
@@ -60,6 +63,11 @@ func NewServer(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcast
 
 	s.setupRoutes()
 	return s
+}
+
+// SetMCPService 绑定标准 MCP 服务端，用于挂载 /mcp 入口及控制台 MCP 配置/审计接口。
+func (s *Server) SetMCPService(svc *mcpserver.Service) {
+	s.mcpSvc = svc
 }
 
 // SessionToken 返回当前服务实例的内存随机会话令牌（供嵌入式桌面窗口自动认证）。
@@ -88,11 +96,19 @@ func isPublicPath(p string) bool {
 //     - 或校验 PBKDF2 访问密码 (Bearer 头 / token 查询参数)。
 func (s *Server) withAuthToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if !sameOriginRequest(r) {
 			s.writeError(w, http.StatusForbidden, "跨站请求被拒绝")
 			return
 		}
 		isLoopback := isLoopbackRequest(r)
+		if !isLoopback && strings.HasPrefix(r.URL.Path, "/api/v1/mcp/") {
+			s.writeError(w, http.StatusForbidden, "MCP 管理接口仅限本机控制台访问")
+			return
+		}
 		cfg := s.configMgr.Get()
 		if !isLoopback && !cfg.LANEnabled {
 			s.writeError(w, http.StatusForbidden, "局域网访问已关闭，请在电脑端控制台的设置中开启")
@@ -212,6 +228,16 @@ func (s *Server) setupRoutes() {
 	// 本地/宿主机文件浏览器 API
 	s.mux.HandleFunc("GET /api/v1/fs/browse", s.handleBrowseFS)
 
+	// MCP 控制台配置与审计 API（仅接受控制台凭据，绝不接受 MCP Token）
+	s.mux.HandleFunc("GET /api/v1/mcp/config", s.handleGetMCPConfig)
+	s.mux.HandleFunc("POST /api/v1/mcp/config", s.handleUpdateMCPConfig)
+	s.mux.HandleFunc("POST /api/v1/mcp/token/rotate", s.handleRotateMCPToken)
+	s.mux.HandleFunc("POST /api/v1/mcp/token/revoke", s.handleRevokeMCPToken)
+	s.mux.HandleFunc("GET /api/v1/mcp/audit", s.handleGetMCPAudit)
+
+	// 标准 MCP Streamable HTTP 入口（由 mcpSvc.Handler 独立做网段与 MCP Token 鉴权）
+	s.mux.HandleFunc("/mcp", s.handleMCP)
+
 	// WebSocket 日志流
 	s.mux.HandleFunc("GET /ws/logs", s.handleWSLogs)
 
@@ -221,7 +247,7 @@ func (s *Server) setupRoutes() {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = w.Write(appIconSVG)
 	})
-	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(indexHTML)
 	})
@@ -902,4 +928,95 @@ func (s *Server) handleBrowseFS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+type mcpConfigView struct {
+	Enabled         bool                  `json:"enabled"`
+	LocalOnly       bool                  `json:"local_only"`
+	AccessScope     string                `json:"access_scope"`
+	DeviceName      string                `json:"device_name"`
+	EffectiveDevice string                `json:"effective_device"`
+	PermissionLevel string                `json:"permission_level"`
+	TokenSet        bool                  `json:"token_set"`
+	Directories     []config.MCPDirPolicy `json:"directories"`
+	AllowedTaskIDs  []string              `json:"allowed_task_ids"`
+	GeneratedToken  string                `json:"generated_token,omitempty"`
+}
+
+func toMCPConfigView(cfg config.MCPConfig, generated string) mcpConfigView {
+	return mcpConfigView{
+		Enabled:         cfg.Enabled,
+		LocalOnly:       cfg.AccessScope == config.MCPAccessLocal,
+		AccessScope:     cfg.AccessScope,
+		DeviceName:      cfg.DeviceName,
+		EffectiveDevice: mcpserver.EffectiveDeviceName(cfg),
+		PermissionLevel: cfg.PermissionLevel,
+		TokenSet:        cfg.TokenHash != "",
+		Directories:     cfg.Directories,
+		AllowedTaskIDs:  cfg.AllowedTaskIDs,
+		GeneratedToken:  generated,
+	}
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if s.mcpSvc == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "MCP 服务未初始化")
+		return
+	}
+	s.mcpSvc.Handler().ServeHTTP(w, r)
+}
+
+func (s *Server) handleGetMCPConfig(w http.ResponseWriter, _ *http.Request) {
+	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, ""))
+}
+
+func (s *Server) handleUpdateMCPConfig(w http.ResponseWriter, r *http.Request) {
+	var in config.MCPUpdateInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		s.writeError(w, http.StatusBadRequest, "解析请求参数失败")
+		return
+	}
+	generated, err := s.configMgr.UpdateMCP(in)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, generated))
+}
+
+func (s *Server) handleRotateMCPToken(w http.ResponseWriter, _ *http.Request) {
+	plain, err := s.configMgr.RotateMCPToken()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, plain))
+}
+
+func (s *Server) handleRevokeMCPToken(w http.ResponseWriter, _ *http.Request) {
+	if err := s.configMgr.RevokeMCPToken(); err != nil {
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, ""))
+}
+
+func (s *Server) handleGetMCPAudit(w http.ResponseWriter, r *http.Request) {
+	if s.mcpSvc == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"entries": []mcpserver.AuditEntry{}})
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	entries := s.mcpSvc.QueryAudit(mcpserver.AuditFilter{
+		Tool:     r.URL.Query().Get("tool"),
+		Decision: r.URL.Query().Get("decision"),
+		Query:    r.URL.Query().Get("q"),
+		Limit:    limit,
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
