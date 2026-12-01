@@ -390,27 +390,54 @@ func TestMCPFileAndExecutionEndToEnd(t *testing.T) {
 	}
 	sleepCmd, sleepArgs := os.Args[0], []string{"-test.run=^TestMCPHelperSleep$"}
 	syncExec, syncArgs := cmdExec, cmdArgs
+	var oemArgs []string
 	if runtime.GOOS == "windows" {
-		script := `Add-Type -Name ConsoleProbe -Namespace AutoNexus -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();';
-if ([AutoNexus.ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 9 }; 'mcp_sync_ok'`
-		var encoded []byte
-		for _, unit := range utf16.Encode([]rune(script)) {
-			encoded = binary.LittleEndian.AppendUint16(encoded, unit)
+		script := `Add-Type -Name ConsoleProbe -Namespace AutoNexus -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint GetOEMCP();';
+if ([AutoNexus.ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 9 };
+Write-Progress -Activity 'MCP progress probe' -Status 'working'; [Console]::WriteLine('mcp_sync_ok');
+$oem = [System.Text.Encoding]::GetEncoding([int][AutoNexus.ConsoleProbe]::GetOEMCP());
+[Console]::WriteLine('mcp_oem_base64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($oem.GetString([byte[]](0xc2, 0xa3)))));
+[Console]::OpenStandardOutput().Write([byte[]](0xc2, 0xa3, 13, 10), 0, 4)`
+		powershellArgs := func(script string) []string {
+			var encoded []byte
+			for _, unit := range utf16.Encode([]rune(script)) {
+				encoded = binary.LittleEndian.AppendUint16(encoded, unit)
+			}
+			return []string{"-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(encoded)}
 		}
-		syncExec, syncArgs = "powershell.exe", []string{"-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(encoded)}
+		syncExec = "powershell"
+		syncArgs = powershellArgs("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script)
+		oemArgs = powershellArgs(script)
 	}
-	recSync, respSync := callMCPRPC(t, h, "127.0.0.1:50000", "127.0.0.1:18080", token, "tools/call", map[string]any{
-		"name": "exec_run",
-		"arguments": map[string]any{
-			"command":      syncExec,
-			"args":         syncArgs,
-			"working_dir":  workDir,
-			"wait_seconds": 10,
-		},
-	})
-	syncSC := requireToolStructuredContent(t, recSync, respSync, "exec_run(sync)")
+	runSync := func(command string, args []string, encoding string) map[string]any {
+		t.Helper()
+		input := map[string]any{"command": command, "args": args, "working_dir": workDir, "wait_seconds": 10}
+		if encoding != "" {
+			input["output_encoding"] = encoding
+		}
+		rec, resp := callMCPRPC(t, h, "127.0.0.1:50000", "127.0.0.1:18080", token, "tools/call", map[string]any{
+			"name": "exec_run", "arguments": input,
+		})
+		return requireToolStructuredContent(t, rec, resp, "exec_run(sync)")
+	}
+	syncSC := runSync(syncExec, syncArgs, "")
 	if syncSC["status"] != "completed" || !strings.Contains(syncSC["output"].(string), "mcp_sync_ok") {
 		t.Fatalf("expected sync exec_run completion with output, got %+v", syncSC)
+	}
+	if runtime.GOOS == "windows" {
+		output := syncSC["output"].(string)
+		if !strings.Contains(output, "[stdout]\t£\n") || strings.Contains(output, "#< CLIXML") {
+			t.Fatalf("expected default UTF-8 output and progress filtering, got %q", output)
+		}
+		oemSC := runSync(syncExec, oemArgs, config.OutputEncodingOEM)
+		output = oemSC["output"].(string)
+		_, expected, present := strings.Cut(output, "mcp_oem_base64=")
+		encoded, _, _ := strings.Cut(expected, "\n")
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if oemSC["status"] != "completed" || !present || err != nil || len(decoded) == 0 ||
+			!strings.Contains(output, "[stdout]\t"+string(decoded)+"\n") || strings.Contains(output, "#< CLIXML") {
+			t.Fatalf("expected OEM interpretation of the UTF-8-compatible bytes and progress filtering, got %q", output)
+		}
 	}
 	firstJobID := syncSC["task_id"].(string)
 
@@ -463,16 +490,7 @@ if ([AutoNexus.ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 9 };
 
 	// 再跑两次同步命令以验证淘汰 firstJobID 的结果和日志。
 	for i := 0; i < 2; i++ {
-		recExtra, respExtra := callMCPRPC(t, h, "127.0.0.1:50000", "127.0.0.1:18080", token, "tools/call", map[string]any{
-			"name": "exec_run",
-			"arguments": map[string]any{
-				"command":      cmdExec,
-				"args":         cmdArgs,
-				"working_dir":  workDir,
-				"wait_seconds": 10,
-			},
-		})
-		_ = requireToolStructuredContent(t, recExtra, respExtra, "exec_run(evict)")
+		runSync(cmdExec, cmdArgs, "")
 	}
 	if len(svc.broadcaster.GetTaskHistory(firstJobID)) != 0 {
 		t.Fatalf("expected evicted transient task %s history to be deleted", firstJobID)

@@ -39,6 +39,32 @@ test('non-JSON API failures show the HTTP status', async () => {
   await assert.rejects(context.requestAPI('/api/v1/status'), /503/);
 });
 
+test('autostart settings use the desktop session and keep the last state on failure', async () => {
+  let onResult;
+  const { context, elements } = workspace(undefined, {
+    crypto: require('node:crypto'),
+    window: {
+      addEventListener(event, fn) { if (event === 'autonexus:logon-startup') onResult = fn; },
+      removeEventListener() { onResult = undefined; },
+      __autonexusLogonStartup: async (token, id, enabled) => {
+        assert.equal(token, 'desktop-session');
+        onResult({detail: enabled ? {id, error: 'access denied'} : {id, status: 'off'}});
+      },
+    },
+  });
+  await context.openSettingsModal();
+  assert.equal(elements.has('logonStartupSetting'), false);
+
+  context.window.__autonexusSessionToken = 'desktop-session';
+  await context.openSettingsModal();
+  assert.equal(elements.get('logonStartupSetting').hidden, false);
+  const toggle = elements.get('chkLogonStartup');
+  toggle.checked = true;
+  await context.updateLogonStartup(true);
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+});
+
 test('idle control bar shows runnable count and hides empty runtime details', () => {
   const { context, elements } = workspace();
   vm.runInContext(`statusAvailable=true; latestStatus={state:'IDLE',tasks:[

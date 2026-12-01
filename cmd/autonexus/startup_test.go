@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,7 @@ import (
 	"autonexus/internal/server"
 )
 
-func TestIsAutoNexusService(t *testing.T) {
+func TestProbeAutoNexusService(t *testing.T) {
 	tests := []struct {
 		name   string
 		root   string
@@ -63,14 +64,14 @@ func TestIsAutoNexusService(t *testing.T) {
 				_, _ = w.Write([]byte(tt.status))
 			}))
 			defer server.Close()
-			if got := isAutoNexusService(server.Client(), server.URL); got != tt.want {
-				t.Fatalf("isAutoNexusService() = %t, want %t", got, tt.want)
+			if got := probeAutoNexusService(server.Client(), server.URL); (got == startupReady) != tt.want {
+				t.Fatalf("probe returned %v, want ready=%t", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestIsAutoNexusServiceWhenAuthEnabled(t *testing.T) {
+func TestProbeAutoNexusServiceWhenAuthEnabled(t *testing.T) {
 	tests := []struct {
 		name       string
 		statusCode int
@@ -110,52 +111,71 @@ func TestIsAutoNexusServiceWhenAuthEnabled(t *testing.T) {
 				w.WriteHeader(tt.statusCode)
 			}))
 			defer server.Close()
-			if got := isAutoNexusService(server.Client(), server.URL); got != tt.want {
-				t.Fatalf("isAutoNexusService() = %t, want %t", got, tt.want)
+			if got := probeAutoNexusService(server.Client(), server.URL); (got == startupReady) != tt.want {
+				t.Fatalf("probe returned %v, want ready=%t", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestBindBeforeRuntimeDoesNotInitializeOnConflict(t *testing.T) {
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+func TestProbeWhileRuntimeStarts(t *testing.T) {
+	handler := &startupHandler{ready: make(chan struct{})}
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	if listener, err := net.Listen("tcp", ts.Listener.Addr().String()); err == nil {
+		listener.Close()
+		t.Fatal("expected the initializing instance to reserve the port")
+	}
+	status, err := ts.Client().Get(ts.URL + "/api/v1/status")
 	if err != nil {
 		t.Fatal(err)
 	}
+	status.Body.Close()
+	if status.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected initializing status to return 503, got %d", status.StatusCode)
+	}
+	if got := probeAutoNexusService(ts.Client(), ts.URL); got != startupInitializing {
+		t.Fatalf("expected the occupied port to identify the initializing instance, got %v", got)
+	}
+	for _, path := range []string{"/mcp", "/api/v1/queue/start"} {
+		res, err := ts.Client().Post(ts.URL+path, "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected %s to be unavailable before runtime starts, got %d", path, res.StatusCode)
+		}
+	}
+	handler.setReady(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			_, _ = io.WriteString(w, "<title>AutoNexus</title>")
+		} else {
+			_, _ = io.WriteString(w, `{"state":"IDLE","tasks":[],"current_task_index":0,"total_tasks_count":0}`)
+		}
+	}))
+	if got := probeAutoNexusService(ts.Client(), ts.URL); got != startupReady {
+		t.Fatalf("expected the same listener to identify the ready instance, got %v", got)
+	}
+}
+
+func TestProbeUnrelatedPortOwner(t *testing.T) {
+	occupied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<title>Other Service</title>")
+	}))
 	defer occupied.Close()
 
-	initialized := false
-	listener, err := bindBeforeRuntime(occupied.Addr().String(), func(net.Listener) error {
-		initialized = true
-		return nil
-	})
+	listener, err := net.Listen("tcp", occupied.Listener.Addr().String())
 	if err == nil {
-		if listener != nil {
-			_ = listener.Close()
-		}
+		listener.Close()
 		t.Fatal("expected binding to the occupied address to fail")
 	}
-	if initialized {
-		t.Fatal("runtime initializer ran despite listener conflict")
+	if got := probeAutoNexusService(occupied.Client(), occupied.URL); got != startupUnknown {
+		t.Fatalf("expected unrelated listener to remain an unknown port owner, got %v", got)
 	}
 }
 
-func TestBindBeforeRuntimeInitializesOnlyAfterListen(t *testing.T) {
-	initialized := false
-	listener, err := bindBeforeRuntime("127.0.0.1:0", func(net.Listener) error {
-		initialized = true
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	if !initialized {
-		t.Fatal("runtime initializer did not run after successful bind")
-	}
-}
-
-func TestIsAutoNexusServiceWhenRealServerAuthAndThrottled(t *testing.T) {
+func TestProbeAutoNexusServiceWhenRealServerAuthAndThrottled(t *testing.T) {
 	cfgMgr, err := config.NewManager(filepath.Join(t.TempDir(), "config.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +203,7 @@ func TestIsAutoNexusServiceWhenRealServerAuthAndThrottled(t *testing.T) {
 	}
 
 	probeClient := &http.Client{Timeout: 800 * time.Millisecond}
-	if !isAutoNexusService(probeClient, ts.URL) {
+	if probeAutoNexusService(probeClient, ts.URL) != startupReady {
 		t.Fatal("expected real authenticated AutoNexus server to be recognized within 800ms even after auth failures")
 	}
 }

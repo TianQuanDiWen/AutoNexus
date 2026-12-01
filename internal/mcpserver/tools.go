@@ -738,6 +738,7 @@ func (s *Service) registerExecRun(srv *mcp.Server) {
 		TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"进程最大超时秒数，默认 120，最大 1800"`
 		WaitSeconds    int      `json:"wait_seconds,omitempty" jsonschema:"本次调用同步等待秒数（超时不杀进程转为后台并返回 task_id），默认 25，最大 55"`
 		Async          bool     `json:"async,omitempty" jsonschema:"是否立即异步返回 task_id（不创建输出镜像，通过 scheduler_get_logs 读取输出）"`
+		OutputEncoding string   `json:"output_encoding,omitempty" jsonschema:"stdout 和 stderr 编码，默认 utf-8。Windows 命令以系统 OEM 代码页输出时可指定 windows-oem"`
 	}
 	type execRunOut struct {
 		Status   string `json:"status"` // completed / running / failed
@@ -755,6 +756,15 @@ func (s *Service) registerExecRun(srv *mcp.Server) {
 			cmdStr := strings.TrimSpace(in.Command)
 			if cmdStr == "" {
 				return execRunOut{}, fmt.Errorf("command 不能为空")
+			}
+			switch in.OutputEncoding {
+			case "", config.OutputEncodingUTF8:
+			case config.OutputEncodingOEM:
+				if runtime.GOOS != "windows" {
+					return execRunOut{}, fmt.Errorf("windows-oem 仅支持 Windows")
+				}
+			default:
+				return execRunOut{}, fmt.Errorf("output_encoding 仅支持 utf-8 或 windows-oem")
 			}
 			aud.Action = "exec"
 			aud.Target = strings.TrimSpace(in.WorkingDir)
@@ -807,6 +817,7 @@ func (s *Service) registerExecRun(srv *mcp.Server) {
 				Args:           append([]string{}, in.Args...),
 				WorkingDir:     cleanedDir,
 				TimeoutSeconds: timeoutSec,
+				OutputEncoding: in.OutputEncoding,
 			}
 
 			if err := s.engine.RunTransient(task, func(res *executor.TaskResult) {

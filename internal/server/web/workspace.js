@@ -18,7 +18,6 @@ let confirmResolver = null;
 let latestMCPConfig = null;
 let latestRevealedMCPToken = '';
 let mcpDirsDraft = [];
-let mcpAllowedTaskIDsDraft = [];
 let mcpAuditEntries = [];
 const stateLabels = { IDLE: '待命', PREPARE: '准备中', RUNNING: '运行中', COOLING: '冷却中', STOPPING: '正在停止', WAITING_SCHEDULE: '等待执行时间' };
 
@@ -249,6 +248,7 @@ async function performAction(key, url, options, message) {
 }
 
 function updateControls() {
+  renderQueueSchedule();
   const busy = latestStatus.state !== 'IDLE';
   const tasks = latestStatus.tasks || [];
   const force = document.getElementById('chkForceRun').checked;
@@ -370,17 +370,6 @@ function renderStatus(data) {
     } else {
       waitBox.style.display = 'none';
     }
-  }
-
-  const inpTime = document.getElementById('inpScheduleTime');
-  const chkSched = document.getElementById('chkAutoSchedule');
-  if (chkSched && inpTime && document.activeElement !== inpTime) {
-    chkSched.checked = !!data.schedule_enabled;
-    if (data.schedule_time) inpTime.value = data.schedule_time;
-  }
-  const tip = document.getElementById('nextScheduleTip');
-  if (tip) {
-    tip.textContent = data.schedule_enabled ? `下次: ${data.schedule_next_run || '-'}` : '未启用';
   }
 
   const tasksStr = JSON.stringify(data.tasks);
@@ -612,12 +601,31 @@ async function moveTask(index, offset) {
   const tasks=[...cachedTasks]; tasks.splice(target,0,tasks.splice(index,1)[0]);
   await performAction('reorder','/api/v1/tasks/reorder',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_ids:tasks.map(t=>t.id)})},'队列顺序已更新');
 };
+function renderQueueSchedule(restoreTime = false) {
+  const toggle = document.getElementById('chkAutoSchedule');
+  const time = document.getElementById('inpScheduleTime');
+  const tip = document.getElementById('nextScheduleTip');
+  toggle.disabled = time.disabled = !statusAvailable || pendingActions.has('schedule');
+  if (!statusAvailable) {
+    tip.textContent = '调度状态暂不可用';
+  } else if (!pendingActions.has('schedule')) {
+    toggle.checked = !!latestStatus.schedule_enabled;
+    if (restoreTime || document.activeElement !== time) time.value = latestStatus.schedule_time || '04:05';
+    tip.textContent = latestStatus.schedule_enabled
+      ? `下次启动 ${latestStatus.schedule_next_run || ''}`.trim()
+      : '未启用';
+  }
+}
+
 async function updateScheduleConfig() {
-  const controls = [document.getElementById('chkAutoSchedule'),document.getElementById('inpScheduleTime')];
-  controls.forEach(input=>input.disabled=true);
-  await performAction('schedule','/api/v1/schedule',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schedule_enabled:controls[0].checked,schedule_time:controls[1].value || '04:05'})},'每日调度已保存');
-  controls.forEach(input=>input.disabled=false);
-};
+  const toggle = document.getElementById('chkAutoSchedule');
+  const time = document.getElementById('inpScheduleTime');
+  await performAction('schedule', '/api/v1/schedule', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({schedule_enabled: toggle.checked, schedule_time: time.value || latestStatus.schedule_time || '04:05'}),
+  }, '每日调度已保存');
+  renderQueueSchedule(true);
+}
 
 async function updateAuthToken() {
   const input = document.getElementById('inpAuthToken');
@@ -663,10 +671,51 @@ function openSettingsModal() {
   if (selTheme) selTheme.value = (latestStatus && latestStatus.theme) || 'auto';
   updateSecurityHint();
   document.getElementById('settingsModal').style.display = 'flex';
+  return updateLogonStartup();
 };
 function closeSettingsModal() {
   document.getElementById('settingsModal').style.display = 'none';
 };
+
+async function updateLogonStartup(enabled = null) {
+  if (!window.__autonexusSessionToken || typeof window.__autonexusLogonStartup !== 'function') return;
+  const row = document.getElementById('logonStartupSetting');
+  if (row.dataset.pending) return;
+  const toggle = document.getElementById('chkLogonStartup');
+  const hint = document.getElementById('logonStartupHint');
+  row.hidden = false;
+  row.dataset.pending = 'true';
+  toggle.disabled = true;
+  hint.textContent = enabled === null ? '正在读取开机自启状态…' : '正在更新开机自启…';
+  try {
+    const id = crypto.randomUUID();
+    const status = await new Promise((resolve, reject) => {
+      const event = 'autonexus:logon-startup';
+      const finish = ({detail}) => {
+        if (detail.id !== id) return;
+        window.removeEventListener(event, finish);
+        if (detail.error) reject(detail.error);
+        else resolve(detail.status);
+      };
+      window.addEventListener(event, finish);
+      window.__autonexusLogonStartup(window.__autonexusSessionToken, id, enabled).catch(error => {
+        window.removeEventListener(event, finish);
+        reject(error);
+      });
+    });
+    toggle.checked = status === 'on';
+    toggle.disabled = false;
+    hint.textContent = '登录 Windows 后启动，启动后收至托盘。MCP 继承宿主权限。';
+  } catch (error) {
+    if (enabled !== null) {
+      toggle.checked = !enabled;
+      toggle.disabled = false;
+    }
+    hint.textContent = typeof error === 'string' ? error : (error.message || '无法更新开机自启状态');
+  } finally {
+    delete row.dataset.pending;
+  }
+}
 
 async function openMCPModal() {
   document.getElementById('mcpModal').style.display = 'flex';
@@ -681,7 +730,6 @@ async function loadMCPConfig() {
     const data = await requestAPI('/api/v1/mcp/config');
     latestMCPConfig = data;
     mcpDirsDraft = Array.isArray(data.directories) ? data.directories.map(d => ({ path: d.path, mode: d.mode || 'ro' })) : [];
-    mcpAllowedTaskIDsDraft = Array.isArray(data.allowed_task_ids) ? [...data.allowed_task_ids] : [];
     renderMCPConfig();
   } catch (error) {
     notifyUser(error.message || '加载 MCP 配置失败', true);
@@ -719,7 +767,6 @@ function renderMCPConfig() {
     }
   }
   renderMCPDirs();
-  renderMCPTasks();
 }
 
 function renderMCPAccessScope() {
@@ -770,40 +817,6 @@ function renderMCPDirs() {
   });
 }
 
-function renderMCPTasks() {
-  const list = document.getElementById('mcpTasksList');
-  if (!list) return;
-  list.replaceChildren();
-  if (!Array.isArray(cachedTasks) || !cachedTasks.length) {
-    const empty = document.createElement('div');
-    empty.className = 'mcp-sub';
-    empty.textContent = '暂无本地任务';
-    list.appendChild(empty);
-    return;
-  }
-  const selected = new Set(mcpAllowedTaskIDsDraft);
-  cachedTasks.forEach(task => {
-    const row = document.createElement('label');
-    row.className = 'mcp-dir-row';
-    row.style.cursor = 'pointer';
-    const left = document.createElement('span');
-    left.className = 'mcp-dir-path';
-    left.textContent = `${task.name || task.id} (${task.id})`;
-    const chk = document.createElement('input');
-    chk.type = 'checkbox';
-    chk.checked = selected.has(task.id);
-    chk.onchange = () => {
-      if (chk.checked) {
-        if (!mcpAllowedTaskIDsDraft.includes(task.id)) mcpAllowedTaskIDsDraft.push(task.id);
-      } else {
-        mcpAllowedTaskIDsDraft = mcpAllowedTaskIDsDraft.filter(id => id !== task.id);
-      }
-    };
-    row.append(left, chk);
-    list.appendChild(row);
-  });
-}
-
 function addMCPDirectory(dirPath, mode = 'ro') {
   const clean = String(dirPath || '').trim();
   if (!clean) return;
@@ -837,7 +850,6 @@ async function saveMCPConfig() {
       permission_level: document.getElementById('selMCPPermissionLevel').value || 'L0',
       device_name: (document.getElementById('inpMCPDeviceName').value || '').trim(),
       directories: mcpDirsDraft.map(d => ({ path: d.path, mode: d.mode === 'rw' ? 'rw' : 'ro' })),
-      allowed_task_ids: [...mcpAllowedTaskIDsDraft],
     };
     const res = await requestAPI('/api/v1/mcp/config', {
       method: 'POST',
@@ -847,7 +859,6 @@ async function saveMCPConfig() {
     latestMCPConfig = res;
     if (res.generated_token) latestRevealedMCPToken = res.generated_token;
     mcpDirsDraft = Array.isArray(res.directories) ? res.directories.map(d => ({ path: d.path, mode: d.mode || 'ro' })) : [];
-    mcpAllowedTaskIDsDraft = Array.isArray(res.allowed_task_ids) ? [...res.allowed_task_ids] : [];
     renderMCPConfig();
     notifyUser(res.generated_token ? 'MCP 已开启并生成访问令牌' : 'MCP 配置已保存');
   } catch (error) {
@@ -1052,6 +1063,8 @@ function openTaskModal(task = null) {
     document.getElementById('taskRefreshInput').value = '04:00';
   }
 
+  const agentAccess = document.getElementById('taskAllowAgent');
+  agentAccess.checked = agentAccess.defaultChecked = !!task && (latestStatus.agent_allowed_task_ids || []).includes(task.id);
   document.getElementById('advancedSettings').open = false;
   modal.style.display = 'flex';
   drawerSnapshot = formSnapshot('taskModal');
@@ -1135,6 +1148,8 @@ async function saveTaskFromModal() {
     maa_config_id: maaConfigId,
     maa_config_name: maaConfigName,
   };
+  const agentAccess = document.getElementById('taskAllowAgent');
+  if (agentAccess.checked !== agentAccess.defaultChecked) payload.allow_agent = agentAccess.checked;
 
   pendingActions.add('saveTask');
   const button = document.getElementById('btnSaveTask');
@@ -1658,7 +1673,7 @@ window.addEventListener('DOMContentLoaded',()=>{
   modalOrder.forEach(id=>{
     const modal = document.getElementById(id);
     modal.setAttribute('role','dialog'); modal.setAttribute('aria-modal','true');
-    modal.setAttribute('aria-label',id==='confirmModal'?'确认操作':id==='settingsModal'?'设置':id==='mcpModal'?'AI / MCP 通用接入':id==='fileBrowserModal'?'选择文件或目录':id==='maaConfigModal'?'自动化配置':'任务配置');
+    modal.setAttribute('aria-label',id==='confirmModal'?'确认操作':id==='settingsModal'?'设置':id==='mcpModal'?'接入与权限':id==='fileBrowserModal'?'选择文件或目录':id==='maaConfigModal'?'自动化配置':'任务配置');
     new MutationObserver(()=>{
       const active = activeModal();
       document.querySelector('main').inert = !!active;

@@ -3,6 +3,7 @@ package executor
 import (
 	"bufio"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -92,6 +93,10 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 		}
 	}
 	cmd := exec.CommandContext(ctx, exePath, cleanArgs...)
+	commandName := filepath.Base(cmd.Path)
+	isWindowsPowerShell := task.HideConsole && runtime.GOOS == "windows" &&
+		(strings.EqualFold(commandName, "powershell.exe") || strings.EqualFold(commandName, "powershell"))
+	decodeOEM := task.OutputEncoding == config.OutputEncodingOEM
 	if task.HideConsole {
 		procjob.HideConsole(cmd)
 	}
@@ -159,20 +164,49 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 	consumePipe := func(reader io.Reader, stream string) {
 		defer pipeWg.Done()
 		buf := bufio.NewReader(reader)
+		pendingCLIXML := false
+		emit := func(message string) {
+			r.broadcaster.Broadcast(LogEntry{
+				Timestamp: time.Now().Format("15:04:05.000"),
+				TaskID:    task.ID,
+				Stream:    stream,
+				Message:   message,
+			})
+		}
 		for {
 			line, err := buf.ReadString('\n')
 			if len(line) > 0 {
 				lastLogUnix.Store(time.Now().Unix())
-				r.broadcaster.Broadcast(LogEntry{
-					Timestamp: time.Now().Format("15:04:05.000"),
-					TaskID:    task.ID,
-					Stream:    stream,
-					Message:   strings.TrimRight(line, "\r\n"),
-				})
+				line = strings.TrimRight(line, "\r\n")
+				if decodeOEM {
+					line = decodeWindowsOEM(line)
+				}
+				if isWindowsPowerShell && stream == "stderr" {
+					if pendingCLIXML {
+						pendingCLIXML = false
+						if isProgressCLIXML(line) {
+							if err != nil {
+								break
+							}
+							continue
+						}
+						emit(powerShellCLIXMLHeader)
+					}
+					if line == powerShellCLIXMLHeader {
+						pendingCLIXML = true
+					} else {
+						emit(line)
+					}
+				} else {
+					emit(line)
+				}
 			}
 			if err != nil {
 				break
 			}
+		}
+		if pendingCLIXML {
+			emit(powerShellCLIXMLHeader)
 		}
 	}
 
@@ -284,6 +318,30 @@ waitLoop:
 	}
 
 	return res
+}
+
+const powerShellCLIXMLHeader = "#< CLIXML"
+
+func isProgressCLIXML(line string) bool {
+	if !strings.HasPrefix(line, "<Objs ") || !strings.HasSuffix(line, "</Objs>") {
+		return false
+	}
+	var document struct {
+		XMLName xml.Name `xml:"http://schemas.microsoft.com/powershell/2004/04 Objs"`
+		Entries []struct {
+			XMLName xml.Name
+			Stream  string `xml:"S,attr"`
+		} `xml:",any"`
+	}
+	if xml.Unmarshal([]byte(line), &document) != nil || len(document.Entries) == 0 {
+		return false
+	}
+	for _, entry := range document.Entries {
+		if entry.XMLName.Local != "Obj" || entry.Stream != "progress" {
+			return false
+		}
+	}
+	return true
 }
 
 func buildTaskEnv(task *config.TaskConfig) []string {

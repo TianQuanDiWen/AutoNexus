@@ -3,11 +3,15 @@
 package desktop
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestNotifyIconDataSize(t *testing.T) {
@@ -105,5 +109,76 @@ func TestBuildSessionTokenInitScript(t *testing.T) {
 	defaultPortScript := buildSessionTokenInitScript("http://127.0.0.1:80/", "secret-tok")
 	if !strings.Contains(defaultPortScript, `"http://127.0.0.1"`) {
 		t.Fatalf("expected default port 80 to be stripped, got %q", defaultPortScript)
+	}
+}
+
+func TestPortableLogonStartupCannotRegister(t *testing.T) {
+	enabled := true
+	if _, err := updateLogonStartup("config.json", 0, &enabled); !errors.Is(err, errProtectedDeployment) {
+		t.Fatalf("expected the portable test executable to be refused before registration, got %v", err)
+	}
+}
+
+func TestLogonStartupRequiresDeploymentPaths(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	exe := filepath.Join(root, "autonexus.exe")
+	configPath := filepath.Join(root, "config.json")
+	for _, file := range []string{exe, configPath} {
+		if err := os.WriteFile(file, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !matchesDeploymentPaths(root, exe, root, configPath) {
+		t.Fatal("expected the installed executable, working directory and config to be accepted")
+	}
+	if matchesDeploymentPaths(root, filepath.Join(outside, "autonexus.exe"), root, configPath) ||
+		matchesDeploymentPaths(root, exe, outside, configPath) ||
+		matchesDeploymentPaths(root, exe, root, filepath.Join(outside, "config.json")) {
+		t.Fatal("expected paths outside the registered deployment to be refused")
+	}
+}
+
+func TestWebViewEnvironmentPinsTrustedPaths(t *testing.T) {
+	t.Setenv("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", "user-runtime")
+	t.Setenv("WEBVIEW2_USER_DATA_FOLDER", "user-data")
+	t.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--user-option")
+	t.Setenv("COREWEBVIEW2_MAX_INSTANCES", "1")
+	t.Setenv("PATH", "user-search-path")
+
+	restore, err := pinWebViewEnvironment("machine-runtime", "protected-data", "system-search-path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restore()
+	if os.Getenv("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER") != "machine-runtime" ||
+		os.Getenv("WEBVIEW2_USER_DATA_FOLDER") != "protected-data" ||
+		os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") != "" ||
+		os.Getenv("COREWEBVIEW2_MAX_INSTANCES") != "" ||
+		os.Getenv("PATH") != "system-search-path" {
+		t.Fatal("expected only the trusted WebView2 startup paths during initialization")
+	}
+}
+
+func TestWebViewRegistryOverrideUsesReplacementRoot(t *testing.T) {
+	machine, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows`, registry.READ|registry.WOW64_64KEY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer machine.Close()
+	if err := overrideWebViewCurrentUser(machine); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := overrideWebViewCurrentUser(0); err != nil {
+			t.Error(err)
+		}
+	}()
+	mapped, err := registry.OpenKey(registry.CURRENT_USER, "CurrentVersion", registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mapped.Close()
+	if path, _, err := mapped.GetStringValue("ProgramFilesDir"); err != nil || path == "" {
+		t.Fatalf("expected the machine value through the process-local registry mapping, got %q, %v", path, err)
 	}
 }

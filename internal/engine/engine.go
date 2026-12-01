@@ -54,6 +54,7 @@ type StatusSnapshot struct {
 	AuthTokenSet          bool                   `json:"auth_token_set"` // 是否已设置访问密码 (与局域网开关解耦，避免界面误判)
 	Theme                 string                 `json:"theme"`          // 界面主题模式: auto/dark/light
 	Tasks                 []*config.TaskConfig   `json:"tasks"`
+	AgentAllowedTaskIDs   []string               `json:"agent_allowed_task_ids"`
 	LastResults           []*executor.TaskResult `json:"last_results"`
 }
 
@@ -203,6 +204,7 @@ func (e *Engine) GetStatus() StatusSnapshot {
 		AuthTokenSet:          cfg.AuthToken != "",
 		Theme:                 cfg.Theme,
 		Tasks:                 tasksCopy,
+		AgentAllowedTaskIDs:   cfg.MCP.AllowedTaskIDs,
 		LastResults:           resultsCopy,
 	}
 }

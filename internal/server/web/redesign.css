@@ -244,7 +244,11 @@ header {
   color:var(--pill-run-text)
 }
 .schedule-controls {
-  flex-wrap:wrap
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px
 }
 .schedule-controls input[type=time] {
   width:104px;
@@ -275,6 +279,30 @@ header {
   font-size:12px;
   font-weight:400;
   margin-left:8px
+}
+.queue-schedule {
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:10px;
+  min-width:0;
+  margin-bottom:10px;
+  padding:8px 0;
+  border-bottom:1px solid var(--card-border);
+  font-size:13px;
+  flex-shrink:0
+}
+.queue-schedule small {
+  display:block;
+  margin-top:3px;
+  color:var(--text-muted);
+  font-size:12px
+}
+.task-agent-access label {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  width:fit-content
 }
 .queue-toolbar {
   display:flex;

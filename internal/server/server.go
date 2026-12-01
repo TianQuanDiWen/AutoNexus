@@ -479,17 +479,22 @@ func (s *Server) handleReorderTasks(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type taskConfigInput struct {
+	config.TaskConfig
+	AllowAgent *bool `json:"allow_agent"`
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
-	var task config.TaskConfig
+	var task taskConfigInput
 	if err := json.NewDecoder(r.Body).Decode(&task); err != nil {
 		s.writeError(w, http.StatusBadRequest, "解析任务 JSON 失败: "+err.Error())
 		return
 	}
-	if err := s.configMgr.AddTask(&task); err != nil {
+	if err := s.configMgr.AddTaskWithAgentAccess(&task.TaskConfig, task.AllowAgent); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusCreated, task)
+	s.writeJSON(w, http.StatusCreated, task.TaskConfig)
 }
 
 func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
@@ -498,17 +503,17 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "缺少 task id")
 		return
 	}
-	var task config.TaskConfig
+	var task taskConfigInput
 	if err := json.NewDecoder(r.Body).Decode(&task); err != nil {
 		s.writeError(w, http.StatusBadRequest, "解析任务 JSON 失败: "+err.Error())
 		return
 	}
 	task.ID = id
-	if err := s.configMgr.UpdateTask(&task); err != nil {
+	if err := s.configMgr.UpdateTaskWithAgentAccess(&task.TaskConfig, task.AllowAgent); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, task)
+	s.writeJSON(w, http.StatusOK, task.TaskConfig)
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {

@@ -296,7 +296,7 @@
     <div class="header-actions"><div class="ws-indicator" role="status">
       <div id="wsDot" class="dot"></div>
       <span id="wsText">连接中...</span>
-    </div><button id="btnMCPModal" class="btn btn-secondary btn-sm" onclick="openMCPModal()">AI 接入</button><button class="btn btn-secondary btn-sm" onclick="openSettingsModal()">设置</button></div>
+    </div><button id="btnMCPModal" class="btn btn-secondary btn-sm" onclick="openMCPModal()">接入与权限</button><button class="btn btn-secondary btn-sm" onclick="openSettingsModal()">设置</button></div>
   </header>
 
   <main class="container">
@@ -315,6 +315,10 @@
     <div class="section-title">
       <span>任务队列<small id="taskCount">0 项任务</small></span>
       <button class="btn btn-primary btn-sm" onclick="openTaskModal()">+ 添加任务</button>
+    </div>
+    <div class="queue-schedule" aria-label="队列定时启动">
+      <span>每日自动调度<small id="nextScheduleTip" aria-live="polite">正在读取调度状态…</small></span>
+      <span class="schedule-controls"><label class="switch"><input type="checkbox" id="chkAutoSchedule" aria-label="开启每日自动调度" onchange="updateScheduleConfig()" disabled><span class="slider"></span></label><input type="time" id="inpScheduleTime" class="form-input" aria-label="每日队列启动时间" onchange="updateScheduleConfig()" disabled></span>
     </div>
     <div class="queue-toolbar" role="group" aria-label="筛选任务"><button class="filter-btn selected" data-filter="all" aria-pressed="true" onclick="setTaskFilter('all')">全部</button><button class="filter-btn" data-filter="pending" aria-pressed="false" onclick="setTaskFilter('pending')">待执行</button><button class="filter-btn" data-filter="done" aria-pressed="false" onclick="setTaskFilter('done')">已完成</button><button class="filter-btn" data-filter="error" aria-pressed="false" onclick="setTaskFilter('error')">异常</button></div>
     <div id="taskList" class="task-list" tabindex="0" aria-label="任务列表">
@@ -337,11 +341,12 @@
   <div id="settingsModal" class="modal-overlay" style="z-index:140" onclick="if(event.target===this) closeSettingsModal()">
     <div class="modal-card" style="max-width:480px">
       <div class="modal-title">设置<button class="btn btn-secondary btn-sm" onclick="closeSettingsModal()">✕</button></div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--card-border);">
-        <span>每日自动调度<small style="display:block;color:var(--text-muted);">每天到点自动启动整个任务队列；各任务自己的「每日最早执行时间」在任务的启动设置里单独配置，互不影响</small></span>
-        <span style="display:flex;align-items:center;gap:10px;"><label class="switch"><input type="checkbox" id="chkAutoSchedule" aria-label="开启每日自动调度" onchange="updateScheduleConfig()"><span class="slider"></span></label><input type="time" id="inpScheduleTime" class="form-input" aria-label="每日调度时间" value="04:05" onchange="updateScheduleConfig()"></span>
+      <div id="logonStartupSetting" hidden>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--card-border);">
+          <span>以管理员权限登录自启<small id="logonStartupHint" role="status" style="display:block;color:var(--text-muted);">正在读取登录自启状态…</small></span>
+          <label class="switch"><input type="checkbox" id="chkLogonStartup" aria-label="以管理员权限登录自启" aria-describedby="logonStartupHint" onchange="updateLogonStartup(this.checked)" disabled><span class="slider"></span></label>
+        </div>
       </div>
-      <div id="nextScheduleTip" style="min-height:18px;font-size:12px;color:var(--text-muted);padding-top:6px;"></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--card-border);">
         <span>界面主题<small style="display:block;color:var(--text-muted);">跟随系统时，界面与标题栏实时响应系统深浅色切换</small></span>
         <select id="selTheme" class="form-input" style="width:118px;" aria-label="界面主题" onchange="updateThemeSetting()"><option value="auto">跟随系统</option><option value="dark">深色</option><option value="light">浅色</option></select>
@@ -366,7 +371,7 @@
 
   <div id="mcpModal" class="modal-overlay" style="z-index:135" onclick="if(event.target===this) closeMCPModal()">
     <div class="modal-card mcp-modal-card">
-      <div class="modal-title"><span>AI / MCP 通用接入</span><button class="btn btn-secondary btn-sm" onclick="closeMCPModal()">✕</button></div>
+      <div class="modal-title"><span>接入与权限</span><button class="btn btn-secondary btn-sm" onclick="closeMCPModal()">✕</button></div>
       <div class="mcp-grid">
         <section class="mcp-card" aria-label="接入配置与权限">
           <div class="mcp-row-between">
@@ -390,6 +395,7 @@
               <option value="L2">L2 - 触发和调整授权任务（已有任务按宿主权限运行）</option>
               <option value="L3">L3 - 宿主机完全托管（可修改任务程序和参数，并以宿主权限执行命令）</option>
             </select>
+            <small class="mcp-sub">在任务编辑中勾选「允许 Agent 调用」，即可授予 L2 访问权限。</small>
           </div>
           <div class="form-group" style="margin:0;">
             <label class="form-label" for="inpMCPDeviceName">设备标识（可选）</label>
@@ -415,12 +421,6 @@
               <button type="button" class="btn btn-secondary btn-sm" onclick="browseAddMCPDir()">+ 浏览添加目录</button>
             </div>
             <div id="mcpDirsList" class="mcp-list" style="max-height:130px;"></div>
-          </div>
-          <div class="mcp-section-box">
-            <div class="mcp-row-between" style="border:0;padding:0;margin-bottom:6px;">
-              <span>L2 允许触发/调参的已有任务<small class="mcp-sub">已有任务按宿主权限运行；未勾选时 L2 禁止触发</small></span>
-            </div>
-            <div id="mcpTasksList" class="mcp-list" style="max-height:110px;"></div>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
             <button type="button" class="btn btn-primary btn-sm" id="btnSaveMCPConfig" onclick="saveMCPConfig()">保存 MCP 配置</button>
@@ -491,6 +491,11 @@
           <input type="text" id="taskDirInput" class="form-input" placeholder="留空默认使用可执行文件同级目录">
           <button type="button" class="btn btn-secondary btn-sm" style="white-space:nowrap;" onclick="openFileBrowser('dir')">📂 浏览</button>
         </div>
+      </div>
+
+      <div class="form-group task-agent-access">
+        <label for="taskAllowAgent"><input type="checkbox" id="taskAllowAgent" aria-describedby="taskAllowAgentHelp"> 允许 Agent 调用</label>
+        <small id="taskAllowAgentHelp" class="mcp-sub">允许 L2 启动此任务和有限调参。L3 可调用所有任务。</small>
       </div>
 
       <details class="advanced-fields" id="advancedSettings"><summary>高级设置 · 超时、刷新与进程清理</summary>

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +43,13 @@ type TaskConfig struct {
 	ExtraEnv        map[string]string `json:"-"`
 	SkipFileLog     bool              `json:"-"`
 	HideConsole     bool              `json:"-"`
+	OutputEncoding  string            `json:"-"`
 }
+
+const (
+	OutputEncodingUTF8 = "utf-8"
+	OutputEncodingOEM  = "windows-oem"
+)
 
 // MCPDirPolicy MCP 目录读写授权条目。
 type MCPDirPolicy struct {
@@ -247,7 +254,7 @@ type MCPUpdateInput struct {
 	DeviceName      string         `json:"device_name"`
 	PermissionLevel string         `json:"permission_level"`
 	Directories     []MCPDirPolicy `json:"directories"`
-	AllowedTaskIDs  []string       `json:"allowed_task_ids"`
+	AllowedTaskIDs  []string       `json:"allowed_task_ids"` // 省略时保留任务详情中的授权
 }
 
 // ValidMCPPermissionLevel 判断 MCP 权限等级是否合法。
@@ -364,6 +371,9 @@ func (m *Manager) UpdateMCP(in MCPUpdateInput) (string, error) {
 	previous := cloneMCPConfig(m.cfg.MCP)
 	if in.AccessScope == "" {
 		in.AccessScope = previous.AccessScope
+	}
+	if in.AllowedTaskIDs == nil {
+		in.AllowedTaskIDs = previous.AllowedTaskIDs
 	}
 	next, err := normalizeMCPConfigInput(in)
 	if err != nil {
@@ -524,6 +534,10 @@ func (m *Manager) SetTaskEnabled(taskID string, enabled bool) error {
 
 // AddTask 动态新增一个任务并落盘
 func (m *Manager) AddTask(task *TaskConfig) error {
+	return m.AddTaskWithAgentAccess(task, nil)
+}
+
+func (m *Manager) AddTaskWithAgentAccess(task *TaskConfig, allowed *bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -546,12 +560,23 @@ func (m *Manager) AddTask(task *TaskConfig) error {
 		}
 	}
 
+	previous := m.cfg.Tasks
 	m.cfg.Tasks = append(m.cfg.Tasks, task)
-	return m.saveLocked()
+	// 新任务默认不继承同 ID 的残留授权。
+	allow := allowed != nil && *allowed
+	if err := m.saveTaskLocked(task.ID, &allow); err != nil {
+		m.cfg.Tasks = previous
+		return err
+	}
+	return nil
 }
 
 // UpdateTask 更新已有任务配置并落盘，落盘失败时回滚内存值。
 func (m *Manager) UpdateTask(task *TaskConfig) error {
+	return m.UpdateTaskWithAgentAccess(task, nil)
+}
+
+func (m *Manager) UpdateTaskWithAgentAccess(task *TaskConfig, allowed *bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -598,8 +623,27 @@ func (m *Manager) UpdateTask(task *TaskConfig) error {
 	if idx < 0 {
 		return fmt.Errorf("未找到任务 ID '%s'", task.ID)
 	}
-	if err := m.saveLocked(); err != nil {
+	if err := m.saveTaskLocked(task.ID, allowed); err != nil {
 		m.cfg.Tasks[idx] = previous
+		return err
+	}
+	return nil
+}
+
+// saveTaskLocked 同时保存任务和 L2 授权，落盘失败时恢复授权列表。
+func (m *Manager) saveTaskLocked(taskID string, allowed *bool) error {
+	if allowed == nil {
+		return m.saveLocked()
+	}
+	previous := m.cfg.MCP.AllowedTaskIDs
+	contains := slices.Contains(previous, taskID)
+	if *allowed && !contains {
+		m.cfg.MCP.AllowedTaskIDs = append(slices.Clone(previous), taskID)
+	} else if !*allowed && contains {
+		m.cfg.MCP.AllowedTaskIDs = slices.DeleteFunc(slices.Clone(previous), func(id string) bool { return id == taskID })
+	}
+	if err := m.saveLocked(); err != nil {
+		m.cfg.MCP.AllowedTaskIDs = previous
 		return err
 	}
 	return nil
@@ -724,8 +768,14 @@ func (m *Manager) DeleteTask(taskID string) error {
 	if !found {
 		return fmt.Errorf("未找到任务 ID '%s'", taskID)
 	}
+	previous := m.cfg.Tasks
 	m.cfg.Tasks = newTasks
-	return m.saveLocked()
+	deny := false
+	if err := m.saveTaskLocked(taskID, &deny); err != nil {
+		m.cfg.Tasks = previous
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) saveLocked() error {

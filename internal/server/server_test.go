@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -446,12 +447,20 @@ func TestServerTaskCRUDAndOperations(t *testing.T) {
 		Args:       []string{"/c", "echo B"},
 		Enabled:    true,
 	}
-	dataB, _ := json.Marshal(taskB)
+	allow := true
+	dataB, _ := json.Marshal(taskConfigInput{TaskConfig: taskB, AllowAgent: &allow})
 	reqB := httptest.NewRequest("POST", "/api/v1/tasks", bytes.NewReader(dataB))
 	recB := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recB, reqB)
 	if recB.Code != http.StatusCreated {
 		t.Fatalf("Expected 201 Created, got %d", recB.Code)
+	}
+	recStatus := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recStatus, httptest.NewRequest("GET", "/api/v1/status", nil))
+	var status engine.StatusSnapshot
+	if err := json.Unmarshal(recStatus.Body.Bytes(), &status); err != nil ||
+		!slices.Contains(status.AgentAllowedTaskIDs, taskB.ID) {
+		t.Fatalf("expected task_b authorization in console status, got %v, err=%v", status.AgentAllowedTaskIDs, err)
 	}
 
 	// 3. 更新任务 A (PUT /api/v1/tasks/task_a)
@@ -462,6 +471,15 @@ func TestServerTaskCRUDAndOperations(t *testing.T) {
 	srv.Handler().ServeHTTP(recUpdate, reqUpdate)
 	if recUpdate.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK on update, got %d", recUpdate.Code)
+	}
+	for _, allowTask := range []bool{true, false} {
+		payload, _ := json.Marshal(taskConfigInput{TaskConfig: taskA, AllowAgent: &allowTask})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/tasks/task_a", bytes.NewReader(payload)))
+		ids := cfgMgr.GetMCP().AllowedTaskIDs
+		if rec.Code != http.StatusOK || slices.Contains(ids, taskA.ID) != allowTask || !slices.Contains(ids, taskB.ID) {
+			t.Fatalf("expected task_a authorization %t, got %v (HTTP %d)", allowTask, ids, rec.Code)
+		}
 	}
 
 	// 4. 切换开关 Toggle (POST /api/v1/tasks/task_a/toggle)
@@ -502,6 +520,9 @@ func TestServerTaskCRUDAndOperations(t *testing.T) {
 	tasksAfterDel := cfgMgr.Get().Tasks
 	if len(tasksAfterDel) != 1 || tasksAfterDel[0].ID != "task_a" {
 		t.Fatalf("Expected only task_a remaining after deletion")
+	}
+	if ids := cfgMgr.GetMCP().AllowedTaskIDs; slices.Contains(ids, taskB.ID) {
+		t.Fatalf("expected deleted task authorization to be removed, got %v", ids)
 	}
 }
 

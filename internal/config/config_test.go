@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -483,7 +484,8 @@ func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
 		t.Fatal("expected UpdateMCP to auto-generate MCP token on first enable")
 	}
 	cfg := mgr.Get().MCP
-	if !cfg.Enabled || cfg.PermissionLevel != "L3" || !VerifyMCPToken(cfg.TokenHash, plain) || len(cfg.AllowedTaskIDs) != 2 {
+	if !cfg.Enabled || cfg.PermissionLevel != "L3" || !VerifyMCPToken(cfg.TokenHash, plain) ||
+		!slices.Equal(cfg.AllowedTaskIDs, []string{"t1", "t2"}) {
 		t.Fatalf("unexpected saved MCP config: %+v", cfg)
 	}
 
@@ -498,6 +500,9 @@ func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
 	}
 	if !VerifyMCPToken(mgr.Get().MCP.TokenHash, plain) {
 		t.Fatal("existing MCP token should remain valid after config update")
+	}
+	if ids := mgr.GetMCP().AllowedTaskIDs; !slices.Equal(ids, []string{"t1", "t2"}) {
+		t.Fatalf("MCP config update with no task list must preserve task authorizations, got %v", ids)
 	}
 
 	// 4. 轮换与吊销令牌

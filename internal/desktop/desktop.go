@@ -19,23 +19,10 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// Config 桌面窗口与系统托盘初始化配置
-type Config struct {
-	Title        string        // 窗口标题
-	URL          string        // 本地访问地址
-	OnLANURL     func() string // 返回当前局域网访问地址，未开启局域网时返回空串；托盘菜单按其返回值实时显隐
-	Width        uint          // 初始宽度
-	Height       uint          // 初始高度
-	Debug        bool          // 是否启用开发者工具
-	Theme        string        // 界面主题: auto(跟随系统)/dark/light
-	SessionToken string        // 进程内随机会话令牌，注入 WebView 内存用于本地认证
-	OnStopQueue  func()        // 托盘菜单“急停日常任务队列”回调
-	OnExit       func()        // 托盘菜单“彻底退出”回调
-}
-
 // App 桌面宿主实例
 type App struct {
 	cfg               Config
+	sessionToken      string
 	w                 webview2.WebView
 	hwnd              uintptr
 	oldWndProc        uintptr
@@ -228,7 +215,7 @@ func (a *App) showContextMenu() {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	titlePtr, _ := windows.UTF16PtrFromString("🖥️  打开主界面")
+	titlePtr, _ := windows.UTF16PtrFromString("打开主界面")
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_STRING, ID_MENU_SHOW, uintptr(unsafe.Pointer(titlePtr)))
 
 	// 每次弹出菜单时实时解析局域网地址：运行时切换局域网开关即刻反映到入口显隐，不依赖启动时快照
@@ -237,18 +224,18 @@ func (a *App) showContextMenu() {
 		lanURL = a.cfg.OnLANURL()
 	}
 	if lanURL != "" {
-		lanPtr, _ := windows.UTF16PtrFromString("🌐  复制局域网访问地址")
+		lanPtr, _ := windows.UTF16PtrFromString("复制局域网地址")
 		_, _, _ = procAppendMenuW.Call(hMenu, MF_STRING, ID_MENU_COPY_LAN, uintptr(unsafe.Pointer(lanPtr)))
 	}
 
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 
-	stopPtr, _ := windows.UTF16PtrFromString("🛑  急停日常任务队列")
+	stopPtr, _ := windows.UTF16PtrFromString("急停日常任务队列")
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_STRING, ID_MENU_STOP_ALL, uintptr(unsafe.Pointer(stopPtr)))
 
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 
-	quitPtr, _ := windows.UTF16PtrFromString("🚪  彻底退出")
+	quitPtr, _ := windows.UTF16PtrFromString("退出")
 	_, _, _ = procAppendMenuW.Call(hMenu, MF_STRING, ID_MENU_QUIT, uintptr(unsafe.Pointer(quitPtr)))
 
 	var pt POINT
@@ -354,7 +341,7 @@ func Run(cfg Config) error {
 		cfg.Title = "AutoNexus 自动化总控平台"
 	}
 
-	w := webview2.NewWithOptions(webview2.WebViewOptions{
+	w, err := newDesktopWebView(cfg.ConfigPath, webview2.WebViewOptions{
 		Debug: cfg.Debug,
 		WindowOptions: webview2.WindowOptions{
 			Title:  cfg.Title,
@@ -363,6 +350,9 @@ func Run(cfg Config) error {
 			Center: true,
 		},
 	})
+	if err != nil {
+		return err
+	}
 	if w == nil {
 		return errors.New("failed to initialize webview2, please ensure Microsoft Edge WebView2 runtime is installed")
 	}
@@ -371,8 +361,7 @@ func Run(cfg Config) error {
 	hwnd := uintptr(w.Window())
 	dark := cfg.Theme == "dark" || (cfg.Theme != "light" && systemPrefersDark())
 	applyChrome(hwnd, dark)
-	// Icon resource 1 is embedded in the executable by the generated Windows .syso file.
-	// Load it once and share the same handle between the window and notification area.
+	// Windows .syso 文件将图标资源 1 嵌入可执行文件。窗口和托盘共用同一个图标句柄。
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	hIcon, _, _ := procLoadImageW.Call(hInstance, 1, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)
 	ownsIcon := hIcon != 0
@@ -395,8 +384,7 @@ func Run(cfg Config) error {
 		if msg == 0 {
 			log.Printf("AutoNexus could not register TaskbarCreated notification: %v", callErr)
 		} else if procChangeWindowMessageFilterEx.Find() == nil {
-			// The application may be elevated while Explorer is not; allow only
-			// this payload-free broadcast so Explorer restart recovery reaches us.
+			// 提权后也要接收 Explorer 重启通知以恢复托盘图标。只放行这条不带数据的广播。
 			if result, _, filterErr := procChangeWindowMessageFilterEx.Call(hwnd, msg, MSGFLT_ALLOW, 0); result == 0 {
 				log.Printf("AutoNexus could not allow TaskbarCreated notification through UIPI: %v", filterErr)
 			} else {
@@ -416,8 +404,14 @@ func Run(cfg Config) error {
 	oldProc, _ := setWindowLongPtr(hwnd, GWLP_WNDPROC, newCallback)
 	app.oldWndProc = oldProc
 
+	if cfg.OnReady != nil {
+		app.sessionToken = cfg.OnReady()
+	}
+
 	// 添加系统托盘图标
-	app.addTrayIcon()
+	if app.addTrayIcon() && cfg.StartInTray {
+		_, _, _ = procShowWindow.Call(hwnd, SW_HIDE)
+	}
 
 	// 网页端把解析后的主题 (含跟随系统的实时变化) 推送到原生侧，标题栏即刻同步
 	_ = w.Bind("__autonexusSetTheme", func(theme string) {
@@ -427,8 +421,9 @@ func Run(cfg Config) error {
 	})
 
 	// 仅向配置的控制台源顶层页面注入进程内随机会话令牌（不落盘；HTTP 走 Authorization 头，WebSocket 握手通过查询参数传递）
-	if script := buildSessionTokenInitScript(cfg.URL, cfg.SessionToken); script != "" {
+	if script := buildSessionTokenInitScript(cfg.URL, app.sessionToken); script != "" {
 		w.Init(script)
+		app.bindLogonStartup()
 	}
 	w.Navigate(cfg.URL)
 

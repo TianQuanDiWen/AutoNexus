@@ -35,10 +35,20 @@ func run() error {
 	noElevate := flag.Bool("no-elevate", false, "禁止自动尝试请求 Windows 管理员特权")
 	noUI := flag.Bool("no-ui", false, "无头后台运行模式 (不创建桌面独立窗口与托盘)")
 	debugUI := flag.Bool("debug-ui", false, "启用桌面端 WebView2 开发者工具与右键菜单")
+	startInTray := flag.Bool("start-in-tray", false, "启动后收至系统托盘")
+	install := flag.Bool("install", false, "部署到受保护的 Windows 安装目录")
 	flag.Parse()
 
-	// 自动检查并提升为 Windows 管理员权限，确保拉起的自动化子任务与游戏能够继承特权，彻底消除 UAC 弹窗
-	if !*noElevate && !IsAdmin() {
+	if *install {
+		if err := installWindows(*noElevate); err != nil {
+			desktop.ShowStartupError("AutoNexus 安装失败", err.Error())
+			return err
+		}
+		return nil
+	}
+
+	// 普通桌面只在已登记的受保护部署中请求提权。
+	if !*noElevate && !IsAdmin() && (*noUI || desktop.IsProtectedDeployment(*cfgPath)) {
 		fmt.Println("检测到当前以普通权限运行，正在以管理员特权启动总控服务，以确保整套自动化流程零弹窗打扰...")
 		if err := RerunAsAdmin(); err != nil {
 			fmt.Printf("自动提权启动失败，降级以当前权限继续运行: %v\n", err)
@@ -66,20 +76,19 @@ func run() error {
 	// 2. Bind synchronously before constructing the engine/runner. A second
 	// launch must not create scheduler state when this address is already owned.
 	listenAddr := fmt.Sprintf("%s:%d", cfg.Host, port)
-	var broadcaster *executor.Broadcaster
-	var eng *engine.Engine
-	var srv *server.Server
-	listener, err := bindBeforeRuntime(listenAddr, func(net.Listener) error {
-		broadcaster = executor.NewBroadcaster(1000)
-		runner := executor.NewRunner(broadcaster)
-		eng = engine.NewEngine(cfgMgr, runner, broadcaster)
-		srv = server.NewServer(cfgMgr, eng, broadcaster)
-		srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger("")))
-		return nil
-	})
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		localURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-		if isAutoNexusService(&http.Client{Timeout: 800 * time.Millisecond}, localURL) {
+		switch probeAutoNexusService(&http.Client{Timeout: 800 * time.Millisecond}, localURL) {
+		case startupInitializing:
+			if *startInTray && !*noUI {
+				return nil
+			}
+			return startupNotice("AutoNexus 正在启动，请稍候。", *noUI)
+		case startupReady:
+			if *startInTray && !*noUI {
+				return nil
+			}
 			result := desktop.ExistingWindowNotFound
 			var restoreErr error
 			if !*noUI {
@@ -104,22 +113,18 @@ func run() error {
 		message := fmt.Sprintf("AutoNexus 无法监听 %s。请检查端口是否被占用，以及主机地址是否有效。\n\n详细信息：%v", listenAddr, err)
 		return startupNotice(message, *noUI)
 	}
+	defer listener.Close()
 
-	// 3. Build the HTTP server around the already-bound socket.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	startup := &startupHandler{ready: make(chan struct{})}
 	httpServer := &http.Server{
 		Addr:              listenAddr,
-		Handler:           srv.Handler(),
+		Handler:           startup,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-
-	// 4. 打印欢迎面板与局域网 IP 提示
-	printBanner(port, &cfg)
-
-	// 5. Start HTTP serving. Errors are delivered to the main flow rather than
-	// calling log.Fatalf from a goroutine (which would silently os.Exit in GUI mode).
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
+	defer httpServer.Close()
 	serveErrors := make(chan error, 1)
 	go func() {
 		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -128,9 +133,22 @@ func run() error {
 		close(serveErrors)
 	}()
 
+	var eng *engine.Engine
+	startRuntime := func() string {
+		broadcaster := executor.NewBroadcaster(1000)
+		runner := executor.NewRunner(broadcaster)
+		eng = engine.NewEngine(cfgMgr, runner, broadcaster)
+		srv := server.NewServer(cfgMgr, eng, broadcaster)
+		srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger("")))
+		startup.setReady(srv.Handler())
+		printBanner(port, &cfg)
+		return srv.SessionToken()
+	}
+
 	var runErr error
 	if *noUI {
 		// 纯后台模式：阻塞等待系统信号
+		startRuntime()
 		select {
 		case <-ctx.Done():
 		case err, ok := <-serveErrors:
@@ -140,37 +158,32 @@ func run() error {
 		}
 	} else {
 		// 桌面 UI 模式：由主线程承载 WebView2 窗口与托盘消息循环
-		go func() {
-			<-ctx.Done()
-			deadline := time.NewTimer(5 * time.Second)
-			defer deadline.Stop()
-			ticker := time.NewTicker(50 * time.Millisecond)
-			defer ticker.Stop()
-			for !desktop.TerminateActiveApp() {
-				select {
-				case <-deadline.C:
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
 		serverFailure := make(chan error, 1)
-		go func() {
-			err, ok := <-serveErrors
-			if !ok {
-				return
-			}
-			log.Printf("HTTP 服务异常退出: %v", err)
-			serverFailure <- err
-			desktop.ShowStartupError("AutoNexus 服务错误", fmt.Sprintf("HTTP 服务异常退出：%v", err))
-			stop()
-		}()
-
 		dCfg := desktop.Config{
 			Title:        "AutoNexus 自动化总控平台",
 			URL:          fmt.Sprintf("http://127.0.0.1:%d", port),
 			Theme:        cfg.Theme,
-			SessionToken: srv.SessionToken(),
+			StartInTray:  *startInTray,
+			ConfigPath:   *cfgPath,
+			PortOverride: *portFlag,
+			OnReady: func() string {
+				token := startRuntime()
+				go func() {
+					<-ctx.Done()
+					desktop.TerminateActiveApp()
+				}()
+				go func() {
+					err, ok := <-serveErrors
+					if !ok {
+						return
+					}
+					log.Printf("HTTP 服务异常退出: %v", err)
+					serverFailure <- err
+					desktop.ShowStartupError("AutoNexus 服务错误", fmt.Sprintf("HTTP 服务异常退出：%v", err))
+					stop()
+				}()
+				return token
+			},
 			// 托盘每次弹出菜单时实时读取配置：运行时切换局域网开关即刻反映到地址入口显隐
 			OnLANURL: func() string {
 				c := cfgMgr.Get()
@@ -200,6 +213,9 @@ func run() error {
 		}
 	}
 
+	if eng == nil {
+		return runErr
+	}
 	fmt.Println("\n正在关闭 AutoNexus 服务...")
 	eng.Close()
 

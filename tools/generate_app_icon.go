@@ -6,14 +6,22 @@ package main
 
 import (
 	"bytes"
+	_ "embed"
+	"encoding/base64"
 	"encoding/binary"
+	"flag"
 	"image"
 	"image/color"
 	"image/png"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"unicode/utf16"
 )
+
+//go:embed generate_windows_resources.ps1
+var windowsResourceScript string
 
 func segmentDistance(px, py, x1, y1, x2, y2 float64) float64 {
 	dx, dy := x2-x1, y2-y1
@@ -81,6 +89,9 @@ func pngBytes(size int) []byte {
 }
 
 func main() {
+	windowsResources := flag.Bool("windows-resources", false, "also regenerate the Windows .syso resources")
+	flag.Parse()
+
 	assets := filepath.Join("internal", "server", "web")
 	sizes := []int{16, 24, 32, 48, 64, 128, 256}
 	images := make([][]byte, len(sizes))
@@ -108,6 +119,15 @@ func main() {
 		ico.Write(img)
 	}
 	must(os.WriteFile(filepath.Join(assets, "app-icon.ico"), ico.Bytes(), 0644))
+	if *windowsResources {
+		var script []byte
+		for _, unit := range utf16.Encode([]rune(windowsResourceScript)) {
+			script = binary.LittleEndian.AppendUint16(script, unit)
+		}
+		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(script))
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		must(cmd.Run())
+	}
 }
 
 func must(err error) {
