@@ -317,8 +317,15 @@
       <button class="btn btn-primary btn-sm" onclick="openTaskModal()">+ 添加任务</button>
     </div>
     <div class="queue-schedule" aria-label="队列定时启动">
-      <span>每日自动调度<small id="nextScheduleTip" aria-live="polite">正在读取调度状态…</small></span>
-      <span class="schedule-controls"><label class="switch"><input type="checkbox" id="chkAutoSchedule" aria-label="开启每日自动调度" onchange="updateScheduleConfig()" disabled><span class="slider"></span></label><input type="time" id="inpScheduleTime" class="form-input" aria-label="每日队列启动时间" onchange="updateScheduleConfig()" disabled></span>
+      <span>每日自动调度<small id="nextScheduleTip" aria-live="polite">正在读取调度状态…</small><small id="todayScheduleRow" hidden><span id="todayScheduleTip"></span> <button type="button" id="btnCancelTodaySchedule" class="btn btn-secondary btn-sm" onclick="saveTodaySchedule('')">取消</button></small></span>
+      <span class="schedule-controls"><label class="switch"><input type="checkbox" id="chkAutoSchedule" aria-label="开启每日自动调度" onchange="updateScheduleConfig(true)" disabled><span class="slider"></span></label><input type="time" id="inpScheduleTime" class="form-input" aria-label="每日队列启动时间" onchange="updateScheduleConfig()" disabled></span>
+      <div id="todaySchedulePopover" class="today-schedule-popover" role="dialog" aria-labelledby="todayScheduleTitle" hidden>
+        <strong id="todayScheduleTitle">安排今日调度</strong>
+        <p id="todaySchedulePrompt"></p>
+        <label for="inpTodayScheduleTime">执行时间</label>
+        <input type="time" id="inpTodayScheduleTime" class="form-input">
+        <div class="today-schedule-actions"><button type="button" class="btn btn-secondary btn-sm" onclick="dismissTodaySchedule()">暂不安排</button><button type="button" id="btnConfirmTodaySchedule" class="btn btn-primary btn-sm" onclick="confirmTodaySchedule()">确认安排</button></div>
+      </div>
     </div>
     <div class="queue-toolbar" role="group" aria-label="筛选任务"><button class="filter-btn selected" data-filter="all" aria-pressed="true" onclick="setTaskFilter('all')">全部</button><button class="filter-btn" data-filter="pending" aria-pressed="false" onclick="setTaskFilter('pending')">待执行</button><button class="filter-btn" data-filter="done" aria-pressed="false" onclick="setTaskFilter('done')">已完成</button><button class="filter-btn" data-filter="error" aria-pressed="false" onclick="setTaskFilter('error')">异常</button></div>
     <div id="taskList" class="task-list" tabindex="0" aria-label="任务列表">
@@ -521,9 +528,9 @@
           <input min="0" step="1" type="number" id="taskCooldownInput" class="form-input" value="8">
         </div>
         <div class="form-group">
-          <label class="form-label">每日最早执行时间 (HH:MM)</label>
+          <label class="form-label">每日刷新时间 (HH:MM)</label>
           <input type="time" id="taskRefreshInput" class="form-input" value="04:00">
-          <small style="display:block;margin-top:4px;color:var(--text-muted);font-size:0.75rem;">该任务每天最早从此刻开始执行；到点前队列会静默等待</small>
+          <small style="display:block;margin-top:4px;color:var(--text-muted);font-size:0.75rem;">定时启动可等待刷新。手动启动会立即补跑当前周期未完成的任务。</small>
         </div>
       </div>
 

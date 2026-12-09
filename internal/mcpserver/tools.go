@@ -77,6 +77,7 @@ func (s *Service) registerReadOnlyTools(srv *mcp.Server) {
 		ScheduleEnabled      bool                   `json:"schedule_enabled"`
 		ScheduleTime         string                 `json:"schedule_time"`
 		ScheduleNextRun      string                 `json:"schedule_next_run,omitempty"`
+		TodaySchedule        string                 `json:"today_schedule,omitempty"`
 		Tasks                []taskSummary          `json:"tasks"`
 		LastResults          []*executor.TaskResult `json:"last_results,omitempty"`
 		ActiveCommandIDs     []string               `json:"active_command_ids"`
@@ -116,6 +117,7 @@ func (s *Service) registerReadOnlyTools(srv *mcp.Server) {
 				ScheduleEnabled:      st.ScheduleEnabled,
 				ScheduleTime:         st.ScheduleTime,
 				ScheduleNextRun:      st.ScheduleNextRun,
+				TodaySchedule:        st.TodaySchedule,
 				Tasks:                tasks,
 				LastResults:          st.LastResults,
 				ActiveCommandIDs:     activeCommands,

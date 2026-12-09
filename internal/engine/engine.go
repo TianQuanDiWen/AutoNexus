@@ -18,9 +18,19 @@ var ErrEngineBusy = errors.New("当前引擎正在运行中")
 // ErrEngineClosed 表示调度引擎已关闭，拒绝接收新的调度或临时任务。
 var ErrEngineClosed = errors.New("调度引擎已关闭")
 
+var errScheduleChanged = errors.New("调度计划已变更")
+
 const (
 	defaultScheduleRetryInterval = 30 * time.Second
 	defaultScheduleRetryMaxWait  = 6 * time.Hour
+)
+
+type queueMode uint8
+
+const (
+	queueManual queueMode = iota
+	queueForced
+	queueScheduled
 )
 
 // State 状态机状态枚举
@@ -49,6 +59,8 @@ type StatusSnapshot struct {
 	ScheduleWaitTarget    string                 `json:"schedule_wait_target,omitempty"`
 	ScheduleEnabled       bool                   `json:"schedule_enabled"`
 	ScheduleTime          string                 `json:"schedule_time"`
+	TodaySchedule         string                 `json:"today_schedule,omitempty"`
+	TodaySuggestion       string                 `json:"today_schedule_suggestion,omitempty"`
 	ScheduleNextRun       string                 `json:"schedule_next_run,omitempty"`
 	LANEnabled            bool                   `json:"lan_enabled"`
 	AuthTokenSet          bool                   `json:"auth_token_set"` // 是否已设置访问密码 (与局域网开关解耦，避免界面误判)
@@ -180,10 +192,26 @@ func (e *Engine) GetStatus() StatusSnapshot {
 		tasksCopy[i] = &item
 	}
 
-	var nextRunStr string
+	var nextRunStr, todaySchedule, todaySuggestion string
 	if cfg.ScheduleEnabled {
 		nextRun := CalculateNextScheduleRun(cfg.ScheduleTime, now)
 		nextRunStr = nextRun.Format("2006-01-02 15:04:05")
+		if at := cfg.TodayScheduleAt(now); !at.IsZero() {
+			todaySchedule = cfg.TodaySchedule
+			if at.After(now) && at.Before(nextRun) {
+				nextRunStr = at.Format("2006-01-02 15:04:05")
+			}
+		} else if e.state == StateIdle && nextRun.Day() != now.Day() {
+			suggested := now.Add(10 * time.Minute)
+			if suggested.Day() == now.Day() {
+				for _, task := range tasksCopy {
+					if task.Enabled && !task.IsCompletedToday {
+						todaySuggestion = suggested.Format(config.TodayScheduleLayout)
+						break
+					}
+				}
+			}
+		}
 	}
 
 	return StatusSnapshot{
@@ -200,6 +228,8 @@ func (e *Engine) GetStatus() StatusSnapshot {
 		ScheduleEnabled:       cfg.ScheduleEnabled,
 		ScheduleTime:          cfg.ScheduleTime,
 		ScheduleNextRun:       nextRunStr,
+		TodaySchedule:         todaySchedule,
+		TodaySuggestion:       todaySuggestion,
 		LANEnabled:            cfg.LANEnabled,
 		AuthTokenSet:          cfg.AuthToken != "",
 		Theme:                 cfg.Theme,
@@ -209,14 +239,45 @@ func (e *Engine) GetStatus() StatusSnapshot {
 	}
 }
 
-// StartQueue 启动串行任务队列 (force=true 时忽略今日完成状态强制全跑，force=false 时智能跳过今日已完成任务)
+// StartQueue 手动启动串行任务队列，补跑当前日常周期内未完成的任务。force 为 true 时执行所有已启用任务。
 func (e *Engine) StartQueue(force bool) error {
+	if force {
+		return e.startQueue(queueForced)
+	}
+	return e.startQueue(queueManual)
+}
+
+func (e *Engine) startQueue(mode queueMode) error {
 	e.mu.Lock()
 	if err := e.checkCanStartLocked("无法重复启动"); err != nil {
 		e.mu.Unlock()
 		return err
 	}
 
+	e.startQueueLocked(mode)
+	return nil
+}
+
+func (e *Engine) startScheduledQueue(daily, today string) error {
+	e.mu.Lock()
+	if err := e.checkCanStartLocked("无法重复启动"); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	claimed, err := e.configMgr.ClaimScheduledRun(daily, today, time.Now())
+	if err != nil || !claimed {
+		e.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return errScheduleChanged
+	}
+	e.startQueueLocked(queueScheduled)
+	return nil
+}
+
+// startQueueLocked 接管队列并释放 e.mu，再启动共用执行循环。
+func (e *Engine) startQueueLocked(mode queueMode) {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancelFunc = cancel
 	e.state = StatePrepare
@@ -227,17 +288,16 @@ func (e *Engine) StartQueue(force bool) error {
 
 	PreventSleep()
 
-	if force {
+	if mode == queueForced {
 		e.broadcaster.EmitSystemLog("SCHEDULER", "================ 调度队列已启动 (强制全跑模式) ================")
 	} else {
 		e.broadcaster.EmitSystemLog("SCHEDULER", "================ 调度队列已启动 (智能日常模式) ================")
 	}
 
-	go e.runQueueLoop(ctx, force)
-	return nil
+	go e.runQueueLoop(ctx, mode)
 }
 
-// SkipScheduleWait 跳过当前等待刷新时刻，立即开跑
+// SkipScheduleWait 取消当前刷新等待，仍检查日常周期完成状态
 func (e *Engine) SkipScheduleWait() error {
 	e.mu.RLock()
 	st := e.state
@@ -333,8 +393,19 @@ func (e *Engine) StopQueue() error {
 	return nil
 }
 
+// planQueueTask 按任务预计执行时所在的日常周期检查完成状态。
+func planQueueTask(mode queueMode, task *config.TaskConfig, now time.Time) (completed bool, wait time.Duration) {
+	if mode == queueForced {
+		return false, 0
+	}
+	if mode == queueScheduled {
+		wait = config.GetWaitDurationUntilRefresh(task.RefreshTime, now)
+	}
+	return config.IsTaskCompletedInCurrentCycle(task, now.Add(wait)), wait
+}
+
 // runQueueLoop 串行执行队列循环
-func (e *Engine) runQueueLoop(ctx context.Context, force bool) {
+func (e *Engine) runQueueLoop(ctx context.Context, mode queueMode) {
 	defer e.finishRun("================ 队列全部完成，系统已就绪 ================")
 
 	cfg := e.configMgr.Get()
@@ -353,18 +424,15 @@ func (e *Engine) runQueueLoop(ctx context.Context, force bool) {
 			continue
 		}
 
-		now := time.Now()
-
-		// 1. 智能清日常模式下检查：该任务在当前日常周期内是否已成功完成？
-		if !force && config.IsTaskCompletedInCurrentCycle(task, now) {
-			e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("[-] 任务 [%s] 在当前日常周期内已完成，自动跳过", task.Name))
+		completed, waitDur := planQueueTask(mode, task, time.Now())
+		if completed {
+			e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("[-] 任务 [%s] 在本次执行对应的日常周期内已完成，自动跳过", task.Name))
 			continue
 		}
 
-		// 2. 检查是否需要等待到达该任务的日常刷新时刻
-		waitDur := config.GetWaitDurationUntilRefresh(task.RefreshTime, now)
-		if !force && waitDur > 0 {
-			waitSec := int64(waitDur.Seconds())
+		if waitDur > 0 {
+			// 倒计时向上取整，避免任务在刷新前启动并记入旧周期。
+			waitSec := int64((waitDur + time.Second - 1) / time.Second)
 			e.mu.Lock()
 			e.state = StateWaitingSchedule
 			e.currentTaskID = task.ID
@@ -388,7 +456,7 @@ func (e *Engine) runQueueLoop(ctx context.Context, force bool) {
 				case <-e.skipWaitChan:
 					ticker.Stop()
 					skipWait = true
-					e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⚡ 收到跳过等待指令，立即唤醒执行任务 [%s]！", task.Name))
+					e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⚡ 收到跳过等待指令，取消任务 [%s] 的刷新等待", task.Name))
 					break waitLoop
 				case <-ticker.C:
 					e.mu.Lock()
@@ -408,12 +476,15 @@ func (e *Engine) runQueueLoop(ctx context.Context, force bool) {
 			e.scheduleWaitTarget = ""
 			e.mu.Unlock()
 
+			if skipWait && config.IsTaskCompletedInCurrentCycle(task, time.Now()) {
+				e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("[-] 任务 [%s] 在当前日常周期内已完成，自动跳过", task.Name))
+				continue
+			}
 			if !skipWait {
 				e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⏰ 刷新时刻已到，开始拉起任务 [%s]...", task.Name))
 			}
 		}
 
-		// 3. 执行任务
 		e.executeOneTask(ctx, task, idx, total)
 
 		// 检查中断
@@ -541,11 +612,14 @@ func CalculateNextScheduleRun(scheduleTimeStr string, now time.Time) time.Time {
 	return target
 }
 
-// schedulerLoop 后台每日定时调度循环
+// schedulerLoop 统一选择每日固定时间和今日一次性计划。
 func (e *Engine) schedulerLoop() {
+	var dailyAt time.Time
+	var dailyTime string
 	for {
 		cfg := e.configMgr.Get()
 		if !cfg.ScheduleEnabled {
+			dailyAt = time.Time{}
 			select {
 			case <-e.stopSchedulerChan:
 				return
@@ -555,11 +629,23 @@ func (e *Engine) schedulerLoop() {
 		}
 
 		now := time.Now()
-		nextRun := CalculateNextScheduleRun(cfg.ScheduleTime, now)
-		waitDuration := nextRun.Sub(now)
+		if dailyAt.IsZero() || dailyTime != cfg.ScheduleTime {
+			dailyTime = cfg.ScheduleTime
+			dailyAt = CalculateNextScheduleRun(dailyTime, now)
+		}
+		todayAt := cfg.TodayScheduleAt(now)
+		if cfg.TodaySchedule != "" && (todayAt.IsZero() || !now.Before(todayAt.Add(e.scheduleRetryMaxWait))) {
+			if err := e.configMgr.ClearTodaySchedule(cfg.TodaySchedule); err != nil {
+				e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("清理过期今日调度失败: %v", err))
+			}
+			todayAt = time.Time{}
+		}
+		nextRun := dailyAt
+		if !todayAt.IsZero() && todayAt.Before(nextRun) {
+			nextRun = todayAt
+		}
 
-		timer := time.NewTimer(waitDuration)
-
+		timer := time.NewTimer(nextRun.Sub(now))
 		select {
 		case <-e.stopSchedulerChan:
 			timer.Stop()
@@ -568,64 +654,85 @@ func (e *Engine) schedulerLoop() {
 			timer.Stop()
 			continue
 		case <-timer.C:
-			e.triggerScheduledQueue(cfg.ScheduleTime)
-			// 休眠 2 秒避免同 1 秒内重复触发
+			dailyDue := !dailyAt.After(nextRun)
+			var today string
+			if !todayAt.IsZero() && !todayAt.After(nextRun) {
+				today = cfg.TodaySchedule
+			}
+			started := e.triggerScheduledQueue(dailyTime, dailyDue, today, nextRun)
+			// 一次接管可以覆盖忙碌期间同时到点的两个计划。
+			if dailyDue || started && !dailyAt.After(time.Now()) {
+				dailyAt = CalculateNextScheduleRun(dailyTime, time.Now())
+			}
 			select {
 			case <-e.stopSchedulerChan:
 				return
-			case <-time.After(2 * time.Second):
+			default:
 			}
 		}
 	}
 }
 
-func (e *Engine) isScheduleCurrent(scheduleTime string) bool {
+func (e *Engine) isScheduleCurrent(dailyTime string, dailyDue bool, today string) bool {
 	cfg := e.configMgr.Get()
-	return cfg.ScheduleEnabled && cfg.ScheduleTime == scheduleTime
+	return cfg.ScheduleEnabled && cfg.ScheduleTime == dailyTime && (dailyDue ||
+		today != "" && cfg.TodaySchedule == today && !cfg.TodayScheduleAt(time.Now()).IsZero())
 }
 
-// triggerScheduledQueue 尝试触发每日定时调度；若当前引擎正忙，
-// 按固定间隔持续重试直至引擎空闲或达到最长等待上限，防止整天日常任务被静默跳过。
-func (e *Engine) triggerScheduledQueue(scheduleTime string) {
-	if !e.isScheduleCurrent(scheduleTime) {
-		return
+// triggerScheduledQueue 统一触发定时队列并保留原有有限忙碌重试机制。
+func (e *Engine) triggerScheduledQueue(dailyTime string, dailyDue bool, today string, scheduledAt time.Time) bool {
+	if !e.isScheduleCurrent(dailyTime, dailyDue, today) {
+		return false
 	}
-	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⏰ 到达每日自动调度时刻 (%s)，自动启动日常任务队列...", scheduleTime))
-	if err := e.StartQueue(false); err == nil || errors.Is(err, ErrEngineClosed) {
-		return
+	var daily string
+	if dailyDue {
+		daily = dailyTime
 	}
-
+	label := daily
+	if today != "" {
+		label = today
+	}
+	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⏰ 到达自动调度时刻 (%s)，自动启动日常任务队列...", label))
 	interval := e.scheduleRetryInterval
 	maxWait := e.scheduleRetryMaxWait
-
-	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⏳ 每日调度 (%s) 触发时引擎正忙，将每 %s 重试一次（最长等待 %s）...", scheduleTime, interval, maxWait))
-	deadline := time.Now().Add(maxWait)
+	deadline := scheduledAt.Add(maxWait)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for {
-		select {
-		case <-e.stopSchedulerChan:
-			return
-		case <-e.scheduleReloadChan:
-			if !e.isScheduleCurrent(scheduleTime) {
-				return
+	for retry := false; ; retry = true {
+		if !e.isScheduleCurrent(dailyTime, dailyDue, today) {
+			return false
+		}
+		if !time.Now().Before(deadline) {
+			e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⚠️ 调度 (%s) 重试超过最长等待上限 (%s)，本次放弃", label, maxWait))
+			return false
+		}
+		err := e.startScheduledQueue(daily, today)
+		if err == nil {
+			if retry {
+				e.broadcaster.EmitSystemLog("SCHEDULER", "⏰ 引擎空闲，已补拉定时调度队列")
 			}
-		case <-ticker.C:
-			if !e.isScheduleCurrent(scheduleTime) {
-				return
-			}
-			if !time.Now().Before(deadline) {
-				e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⚠️ 每日调度 (%s) 重试超过最长等待上限 (%s)，本次放弃", scheduleTime, maxWait))
-				return
-			}
-			err := e.StartQueue(false)
-			if err == nil {
-				e.broadcaster.EmitSystemLog("SCHEDULER", "⏰ 引擎空闲，已补拉每日定时调度队列")
-				return
-			}
-			if errors.Is(err, ErrEngineClosed) {
-				return
+			return true
+		}
+		if errors.Is(err, ErrEngineClosed) || errors.Is(err, errScheduleChanged) {
+			return false
+		}
+		if !errors.Is(err, ErrEngineBusy) {
+			e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("自动调度启动失败: %v", err))
+		} else if !retry {
+			e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf("⏳ 调度 (%s) 触发时引擎正忙，将每 %s 重试一次（最长等待 %s）...", label, interval, maxWait))
+		}
+	waitRetry:
+		for {
+			select {
+			case <-e.stopSchedulerChan:
+				return false
+			case <-e.scheduleReloadChan:
+				if !e.isScheduleCurrent(dailyTime, dailyDue, today) {
+					return false
+				}
+			case <-ticker.C:
+				break waitRetry
 			}
 		}
 	}

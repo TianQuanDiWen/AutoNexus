@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"autonexus/internal/config"
@@ -1314,4 +1315,77 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 				ep.method, ep.path, recLAN.Code, recLAN.Body.String())
 		}
 	}
+}
+
+func TestServerTodayScheduleAPI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(engine.CalculateNextScheduleRun("10:07", time.Now())) + 45*time.Second)
+		srv, mgr, eng := setupTestServer(t)
+		post := func(path, body string, want int) {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/api/v1/schedule"+path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("%s %s: status=%d want=%d body=%s", path, body, rec.Code, want, rec.Body.String())
+			}
+		}
+		status := func() engine.StatusSnapshot {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/status", nil))
+			var st engine.StatusSnapshot
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &st) != nil {
+				t.Fatalf("invalid status: %s", rec.Body.String())
+			}
+			return st
+		}
+		post("", `{"schedule_enabled":true,"schedule_time":"04:30"}`, 200)
+		if st := status(); st.TodaySuggestion != "" {
+			t.Fatal("suggested with no pending tasks")
+		}
+		if err := mgr.AddTask(&config.TaskConfig{ID: "pending", Name: "Pending", Executable: "sh", Enabled: true, RefreshTime: "00:00"}); err != nil {
+			t.Fatal(err)
+		}
+		post("", `{"schedule_enabled":true,"schedule_time":"11:00"}`, 200)
+		if st := status(); st.TodaySuggestion != "" {
+			t.Fatal("suggested before fixed schedule")
+		}
+		post("", `{"schedule_enabled":true,"schedule_time":"10:07"}`, 200)
+		want := time.Now().Add(10 * time.Minute).Format(config.TodayScheduleLayout)
+		if st := status(); st.TodaySuggestion != want || st.TodaySuggestion[11:] != "10:17" {
+			t.Fatalf("suggestion=%q want=%q", st.TodaySuggestion, want)
+		}
+		plan := time.Now().Add(13 * time.Minute).Format(config.TodayScheduleLayout)
+		post("/today", `{}`, 400)
+		post("/today", `{"today_schedule":"`+time.Now().Format(config.TodayScheduleLayout)+`"}`, 400)
+		post("/today", `{"today_schedule":"`+time.Now().AddDate(0, 0, 1).Format(config.TodayScheduleLayout)+`"}`, 400)
+		post("/today", `{"today_schedule":"`+plan+`"}`, 200)
+		if st := status(); st.TodaySchedule != plan || st.TodaySuggestion != "" || st.ScheduleTime != "10:07" {
+			t.Fatalf("wrong plan or daily schedule: %+v", st)
+		}
+		post("/today", `{"today_schedule":"`+want+`"}`, 400)
+		post("/today", `{"today_schedule":""}`, 200)
+		if st := status(); st.TodaySchedule != "" || !st.ScheduleEnabled {
+			t.Fatalf("cancel changed daily schedule: %+v", st)
+		}
+		post("/today", `{"today_schedule":"`+plan+`"}`, 200)
+		post("", `{"schedule_enabled":false}`, 200)
+		if st := status(); st.TodaySchedule != "" || st.TodaySuggestion != "" || st.ScheduleEnabled {
+			t.Fatalf("disable did not clear plan: %+v", st)
+		}
+		post("/today", `{"today_schedule":"`+plan+`"}`, 400)
+		if err := os.Remove(mgr.FilePath()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(mgr.FilePath(), 0755); err != nil {
+			t.Fatal(err)
+		}
+		post("", `{"schedule_enabled":true,"schedule_time":"04:30"}`, 500)
+		if st := status(); st.ScheduleEnabled || st.TodaySuggestion != "" {
+			t.Fatalf("failed save changed config: %+v", st)
+		}
+		eng.Close()
+	})
 }

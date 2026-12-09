@@ -238,9 +238,10 @@ async function performAction(key, url, options, message) {
   try {
     await requestAPI(url, options);
     if (message) notifyUser(message);
-    await fetchStatus();
+    return await fetchStatus();
   } catch (error) {
     notifyUser(error.message || '连接失败，请重试', true);
+    return false;
   } finally {
     pendingActions.delete(key);
     updateControls();
@@ -392,10 +393,12 @@ async function fetchStatus() {
     updateSecurityHint();
     applyTheme();
     updateConnectionIndicator();
+    return true;
   } catch {
     statusAvailable = false;
     updateConnectionIndicator();
     updateControls();
+    return false;
   }
 };
 
@@ -605,26 +608,72 @@ function renderQueueSchedule(restoreTime = false) {
   const toggle = document.getElementById('chkAutoSchedule');
   const time = document.getElementById('inpScheduleTime');
   const tip = document.getElementById('nextScheduleTip');
-  toggle.disabled = time.disabled = !statusAvailable || pendingActions.has('schedule');
+  const pending = pendingActions.has('schedule');
+  toggle.disabled = time.disabled = !statusAvailable || pending;
+  document.getElementById('btnConfirmTodaySchedule').disabled = !statusAvailable || pending;
+  document.getElementById('btnCancelTodaySchedule').disabled = !statusAvailable || pending;
   if (!statusAvailable) {
     tip.textContent = '调度状态暂不可用';
-  } else if (!pendingActions.has('schedule')) {
+    dismissTodaySchedule();
+  } else if (!pending) {
     toggle.checked = !!latestStatus.schedule_enabled;
     if (restoreTime || document.activeElement !== time) time.value = latestStatus.schedule_time || '04:05';
     tip.textContent = latestStatus.schedule_enabled
       ? `下次启动 ${latestStatus.schedule_next_run || ''}`.trim()
       : '未启用';
+    const plan = latestStatus.today_schedule;
+    document.getElementById('todayScheduleRow').hidden = !plan;
+    document.getElementById('todayScheduleTip').textContent = plan ? `今日调度：${plan.slice(11)}` : '';
+    const suggestion = latestStatus.today_schedule_suggestion;
+    const popover = document.getElementById('todaySchedulePopover');
+    if (!suggestion || popover.dataset.date !== suggestion.slice(0,10)) {
+      dismissTodaySchedule();
+    } else if (!popover.hidden) {
+      renderTodaySchedulePrompt();
+    }
   }
 }
 
-async function updateScheduleConfig() {
+function renderTodaySchedulePrompt() {
+  const count = (latestStatus.tasks || []).filter(t => t.enabled && !t.is_completed_today).length;
+  document.getElementById('todaySchedulePrompt').textContent = `今日还有 ${count} 项任务未完成`;
+}
+
+function dismissTodaySchedule() {
+  document.getElementById('todaySchedulePopover').hidden = true;
+}
+
+async function updateScheduleConfig(fromToggle = false) {
   const toggle = document.getElementById('chkAutoSchedule');
   const time = document.getElementById('inpScheduleTime');
-  await performAction('schedule', '/api/v1/schedule', {
+  const enabling = fromToggle && toggle.checked && !latestStatus.schedule_enabled;
+  const saved = await performAction('schedule', '/api/v1/schedule', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({schedule_enabled: toggle.checked, schedule_time: time.value || latestStatus.schedule_time || '04:05'}),
   }, '每日调度已保存');
   renderQueueSchedule(true);
+  const suggestion = latestStatus.today_schedule_suggestion;
+  if (enabling && saved && statusAvailable && suggestion) {
+    const popover = document.getElementById('todaySchedulePopover');
+    popover.dataset.date = suggestion.slice(0,10);
+    document.getElementById('inpTodayScheduleTime').value = suggestion.slice(11);
+    renderTodaySchedulePrompt();
+    popover.hidden = false;
+  }
+}
+
+async function saveTodaySchedule(value) {
+  const saved = await performAction('schedule', '/api/v1/schedule/today', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({today_schedule: value}),
+  }, value ? '今日调度已安排' : '今日调度已取消');
+  if (saved) dismissTodaySchedule();
+}
+
+function confirmTodaySchedule() {
+  const time = document.getElementById('inpTodayScheduleTime').value;
+  if (!time) { notifyUser('请选择今日执行时间', true); return; }
+  return saveTodaySchedule(`${document.getElementById('todaySchedulePopover').dataset.date} ${time}`);
 }
 
 async function updateAuthToken() {

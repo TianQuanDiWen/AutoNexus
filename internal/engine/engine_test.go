@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"autonexus/internal/config"
@@ -43,6 +44,7 @@ func TestEngineQueueFlow(t *testing.T) {
 			Executable:      execName,
 			Args:            args1,
 			CooldownSeconds: 1, // 缩短单测等待时间
+			RefreshTime:     "00:00",
 		},
 		{
 			ID:              "t2",
@@ -51,6 +53,7 @@ func TestEngineQueueFlow(t *testing.T) {
 			Executable:      execName,
 			Args:            args2,
 			CooldownSeconds: 1,
+			RefreshTime:     "00:00",
 		},
 	}
 	if err := cfgMgr.UpdateTasks(tasks); err != nil {
@@ -60,6 +63,7 @@ func TestEngineQueueFlow(t *testing.T) {
 	broadcaster := executor.NewBroadcaster(50)
 	runner := executor.NewRunner(broadcaster)
 	eng := NewEngine(cfgMgr, runner, broadcaster)
+	t.Cleanup(eng.Close)
 
 	status := eng.GetStatus()
 	if status.State != StateIdle {
@@ -120,6 +124,56 @@ func TestEngineQueueFlow(t *testing.T) {
 	t.Logf("Engine successfully skipped all completed tasks in routine mode")
 
 	_ = os.Remove(cfgPath)
+}
+
+func TestManualMakeupKeepsScheduledRunAfterRefresh(t *testing.T) {
+	manualStart := time.Date(2026, time.December, 1, 2, 0, 0, 0, time.UTC)
+	task := &config.TaskConfig{RefreshTime: "04:00"}
+	if completed, wait := planQueueTask(queueManual, task, manualStart); completed || wait != 0 {
+		t.Fatalf("manual makeup should run immediately: completed=%t wait=%s", completed, wait)
+	}
+
+	success := true
+	task.LastSuccess = &success
+	task.LastStartTime = "2026-12-01 02:00:00"
+	scheduledStart := manualStart.Add(time.Hour)
+	if completed, wait := planQueueTask(queueScheduled, task, scheduledStart); completed || wait != time.Hour {
+		t.Fatalf("scheduled run should wait for the new cycle: completed=%t wait=%s", completed, wait)
+	}
+}
+
+func TestSkipScheduleWaitDoesNotRepeatCompletedCycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(CalculateNextScheduleRun("03:00", time.Now())))
+		cfgMgr, err := config.NewManager(filepath.Join(t.TempDir(), "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		success := true
+		if err := cfgMgr.UpdateTasks([]*config.TaskConfig{
+			{ID: "completed", Name: "Completed", Enabled: true, RefreshTime: "04:00", LastSuccess: &success, LastStartTime: time.Now().Add(-time.Hour).Format("2006-01-02 15:04:05")},
+			{ID: "next", Name: "Next", Enabled: true, RefreshTime: "05:00"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		b := executor.NewBroadcaster(20)
+		eng := NewEngine(cfgMgr, executor.NewRunner(b), b)
+		defer eng.Close()
+		if err := eng.startQueue(queueScheduled); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if st := eng.GetStatus(); st.State != StateWaitingSchedule || st.CurrentTaskID != "completed" {
+			t.Fatalf("expected completed task to wait for refresh, got %+v", st)
+		}
+		if err := eng.SkipScheduleWait(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if st := eng.GetStatus(); st.State != StateWaitingSchedule || st.CurrentTaskID != "next" || len(st.LastResults) != 0 {
+			t.Fatalf("expected completed task to be skipped and next task to wait, got %+v", st)
+		}
+	})
 }
 
 func TestTotalElapsedIncludesCoolingAndFreezesAtEnd(t *testing.T) {
@@ -213,7 +267,7 @@ func TestTriggerScheduledQueueRetriesWhileBusy(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		eng.triggerScheduledQueue("04:05")
+		eng.triggerScheduledQueue("04:05", true, "", time.Now())
 	}()
 
 	time.Sleep(30 * time.Millisecond)
@@ -262,7 +316,7 @@ func TestTriggerScheduledQueueStopsOnDeadlineOrClose(t *testing.T) {
 	doneTimeout := make(chan struct{})
 	go func() {
 		defer close(doneTimeout)
-		engTimeout.triggerScheduledQueue("04:05")
+		engTimeout.triggerScheduledQueue("04:05", true, "", time.Now())
 	}()
 	select {
 	case <-doneTimeout:
@@ -284,7 +338,7 @@ func TestTriggerScheduledQueueStopsOnDeadlineOrClose(t *testing.T) {
 	doneClose := make(chan struct{})
 	go func() {
 		defer close(doneClose)
-		engClose.triggerScheduledQueue("04:05")
+		engClose.triggerScheduledQueue("04:05", true, "", time.Now())
 	}()
 	time.Sleep(20 * time.Millisecond)
 	close(engClose.stopSchedulerChan)
@@ -446,7 +500,7 @@ func TestEngineCloseRejectsAllStartsAndPreCancelSkipsRun(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		engDeadline.triggerScheduledQueue("04:05")
+		engDeadline.triggerScheduledQueue("04:05", true, "", time.Now())
 	}()
 	time.Sleep(5 * time.Millisecond)
 	engDeadline.mu.Lock()
@@ -470,13 +524,13 @@ func TestEngineCloseRejectsAllStartsAndPreCancelSkipsRun(t *testing.T) {
 		scheduleRetryInterval: 20 * time.Millisecond,
 		scheduleRetryMaxWait:  time.Second,
 	}
-	engStale.triggerScheduledQueue("04:05")
+	engStale.triggerScheduledQueue("04:05", true, "", time.Now())
 	if engStale.GetStatus().State != StateIdle || len(engStale.GetStatus().LastResults) != 0 {
 		t.Fatalf("expected disabled schedule not to trigger queue, status=%+v", engStale.GetStatus())
 	}
 
 	_ = cfgMgr.UpdateSchedule(true, "05:00")
-	engStale.triggerScheduledQueue("04:05")
+	engStale.triggerScheduledQueue("04:05", true, "", time.Now())
 	if engStale.GetStatus().State != StateIdle || len(engStale.GetStatus().LastResults) != 0 {
 		t.Fatalf("expected changed schedule time not to trigger queue, status=%+v", engStale.GetStatus())
 	}
@@ -488,7 +542,7 @@ func TestEngineCloseRejectsAllStartsAndPreCancelSkipsRun(t *testing.T) {
 	staleDone := make(chan struct{})
 	go func() {
 		defer close(staleDone)
-		engStale.triggerScheduledQueue("04:05")
+		engStale.triggerScheduledQueue("04:05", true, "", time.Now())
 	}()
 	time.Sleep(10 * time.Millisecond)
 	_ = cfgMgr.UpdateSchedule(true, "05:00")
@@ -503,4 +557,197 @@ func TestEngineCloseRejectsAllStartsAndPreCancelSkipsRun(t *testing.T) {
 	if engStale.GetStatus().State != StateIdle || len(engStale.GetStatus().LastResults) != 0 {
 		t.Fatalf("expected changed schedule time during retry not to trigger queue, status=%+v", engStale.GetStatus())
 	}
+}
+
+func TestTodayScheduleRunsAfterRestartAndKeepsDaily(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(CalculateNextScheduleRun("03:00", time.Now())))
+		cfgMgr, err := config.NewManager(filepath.Join(t.TempDir(), "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exe, args := "sh", []string{"-c", "echo done"}
+		if runtime.GOOS == "windows" {
+			exe, args = "cmd.exe", []string{"/c", "echo done"}
+		}
+		success := true
+		lastStart := time.Now().Add(-time.Hour).Format("2006-01-02 15:04:05")
+		if err := cfgMgr.UpdateTasks([]*config.TaskConfig{
+			{ID: "done", Enabled: true, Executable: exe, Args: args, RefreshTime: "00:00", LastSuccess: &success, LastStartTime: lastStart},
+			{ID: "refresh", Enabled: true, Executable: exe, Args: args, RefreshTime: "04:00", LastSuccess: &success, LastStartTime: lastStart},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfgMgr.UpdateSchedule(true, "02:00"); err != nil {
+			t.Fatal(err)
+		}
+		plan := time.Now().Add(10 * time.Minute).Format(config.TodayScheduleLayout)
+		if err := cfgMgr.UpdateTodaySchedule(plan); err != nil {
+			t.Fatal(err)
+		}
+		cfgMgr, err = config.NewManager(cfgMgr.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := executor.NewBroadcaster(100)
+		b.SetLogDir(t.TempDir())
+		eng := NewEngine(cfgMgr, executor.NewRunner(b), b)
+		defer eng.Close()
+		synctest.Wait()
+		if st := eng.GetStatus(); st.TodaySchedule != plan || st.State != StateIdle || st.ScheduleNextRun != plan+":00" {
+			t.Fatalf("future plan not restored: %+v", st)
+		}
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if st := eng.GetStatus(); st.TodaySchedule != "" || st.State != StateWaitingSchedule || st.CurrentTaskID != "refresh" || len(st.LastResults) != 0 {
+			t.Fatalf("one-shot must skip completed and wait for refresh: %+v", st)
+		}
+		eng.NotifyScheduleChanged()
+		eng.NotifyScheduleChanged()
+		if err := cfgMgr.UpdateSchedule(false, ""); err != nil {
+			t.Fatal(err)
+		}
+		eng.NotifyScheduleChanged()
+		synctest.Wait()
+		if st := eng.GetStatus(); st.State != StateWaitingSchedule {
+			t.Fatalf("disabling schedule stopped active queue: %+v", st)
+		}
+		if err := cfgMgr.UpdateSchedule(true, ""); err != nil {
+			t.Fatal(err)
+		}
+		eng.NotifyScheduleChanged()
+		time.Sleep(50*time.Minute + time.Second)
+		synctest.Wait()
+		if st := eng.GetStatus(); st.State != StateIdle || len(st.LastResults) != 1 || st.LastResults[0].TaskID != "refresh" || !st.LastResults[0].Success {
+			t.Fatalf("one-shot did not finish once: %+v", st)
+		}
+		reloaded, err := config.NewManager(cfgMgr.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := reloaded.Get(); c.TodaySchedule != "" || c.ScheduleTime != "02:00" {
+			t.Fatalf("consumption or fixed schedule not persisted: %+v", c)
+		}
+		time.Sleep(time.Until(CalculateNextScheduleRun("02:00", time.Now())) + time.Second)
+		synctest.Wait()
+		if st := eng.GetStatus(); st.State != StateWaitingSchedule || st.CurrentTaskID != "refresh" || len(st.LastResults) != 1 || st.LastResults[0].TaskID != "done" {
+			t.Fatalf("next daily schedule was not triggered: %+v", st)
+		}
+	})
+}
+
+func TestTodayScheduleBusyRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, now, daily string
+		wait             time.Duration
+		run              bool
+	}{
+		{"same-time", "03:00", "03:01", 75 * time.Second, true},
+		{"today-only", "03:00", "02:00", 75 * time.Second, true},
+		{"cancel", "03:00", "02:00", 75 * time.Second, false},
+		{"disable", "03:00", "02:00", 75 * time.Second, false},
+		{"midnight", "23:58", "12:00", 2*time.Minute + time.Second, false},
+		{"deadline", "10:00", "09:00", 6*time.Hour + time.Minute + time.Second, false},
+		{"daily-deadline", "03:00", "03:02", 6*time.Hour + 3*time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Until(CalculateNextScheduleRun(tc.now, time.Now())))
+				cfgMgr, err := config.NewManager(filepath.Join(t.TempDir(), "config.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cfgMgr.UpdateSchedule(true, tc.daily); err != nil {
+					t.Fatal(err)
+				}
+				plan := time.Now().Add(time.Minute).Format(config.TodayScheduleLayout)
+				if err := cfgMgr.UpdateTodaySchedule(plan); err != nil {
+					t.Fatal(err)
+				}
+				b := executor.NewBroadcaster(100)
+				eng := NewEngine(cfgMgr, executor.NewRunner(b), b)
+				defer eng.Close()
+				eng.mu.Lock()
+				eng.state = StateRunning
+				eng.mu.Unlock()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if cfgMgr.Get().TodaySchedule != plan {
+					t.Fatal("busy engine consumed the plan")
+				}
+				if tc.name == "cancel" {
+					if err := cfgMgr.UpdateTodaySchedule(""); err != nil {
+						t.Fatal(err)
+					}
+					eng.NotifyScheduleChanged()
+				} else if tc.name == "disable" {
+					if err := cfgMgr.UpdateSchedule(false, ""); err != nil {
+						t.Fatal(err)
+					}
+					eng.NotifyScheduleChanged()
+				}
+				time.Sleep(tc.wait - time.Minute)
+				eng.mu.Lock()
+				eng.state = StateIdle
+				eng.mu.Unlock()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if cfgMgr.Get().TodaySchedule != "" {
+					t.Fatal("plan was not consumed or expired")
+				}
+				starts := 0
+				for _, log := range b.GetHistory() {
+					if strings.Contains(log.Message, "调度队列已启动") {
+						starts++
+					}
+				}
+				want := 0
+				if tc.run {
+					want = 1
+				}
+				if starts != want {
+					t.Fatalf("queue starts=%d, want %d", starts, want)
+				}
+			})
+		})
+	}
+}
+
+func TestTodaySuggestionRequiresPendingIdleQueueBeforeMidnight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(CalculateNextScheduleRun("23:49", time.Now())) + 45*time.Second)
+		mgr, err := config.NewManager(filepath.Join(t.TempDir(), "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.UpdateSchedule(true, "04:05"); err != nil {
+			t.Fatal(err)
+		}
+		task := &config.TaskConfig{ID: "pending", Enabled: true, RefreshTime: "00:00"}
+		if err := mgr.UpdateTasks([]*config.TaskConfig{task}); err != nil {
+			t.Fatal(err)
+		}
+		eng := &Engine{state: StateIdle, configMgr: mgr}
+		if st := eng.GetStatus(); st.TodaySuggestion != time.Now().Add(10*time.Minute).Format(config.TodayScheduleLayout) {
+			t.Fatalf("wrong default: %+v", st)
+		}
+		eng.state = StateRunning
+		if eng.GetStatus().TodaySuggestion != "" {
+			t.Fatal("busy queue offered a plan")
+		}
+		eng.state = StateIdle
+		if err := mgr.UpdateTaskRunStats(task.ID, time.Now().Format("2006-01-02 15:04:05"), "1s", true, ""); err != nil {
+			t.Fatal(err)
+		}
+		if eng.GetStatus().TodaySuggestion != "" {
+			t.Fatal("completed queue offered a plan")
+		}
+		if err := mgr.UpdateTaskRunStats(task.ID, time.Now().Format("2006-01-02 15:04:05"), "1s", false, ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Second)
+		if eng.GetStatus().TodaySuggestion != "" {
+			t.Fatal("default crossed midnight")
+		}
+	})
 }

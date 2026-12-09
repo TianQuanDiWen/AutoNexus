@@ -85,6 +85,8 @@ type Config struct {
 	ScheduleTime    string        `json:"schedule_time"`    // 每日自动调度启动时间 (如 "04:05")
 	MCP             MCPConfig     `json:"mcp"`              // 标准 MCP AI 接入与权限配置
 	Tasks           []*TaskConfig `json:"tasks"`            // 任务列表（按调度顺序排列）
+
+	TodaySchedule string `json:"today_schedule,omitempty"` // 今日一次性调度，本机日期及分钟
 }
 
 // DefaultConfig 生成开箱即用的默认配置模版（黑盒任务由用户通过 Web 控制台灵活添加）
@@ -223,6 +225,7 @@ func (m *Manager) Get() Config {
 		Theme:           m.cfg.Theme,
 		ScheduleEnabled: m.cfg.ScheduleEnabled,
 		ScheduleTime:    m.cfg.ScheduleTime,
+		TodaySchedule:   m.cfg.TodaySchedule,
 		MCP:             cloneMCPConfig(m.cfg.MCP),
 		Tasks:           tasksCopy,
 	}
@@ -445,12 +448,90 @@ func (m *Manager) UpdateTasks(tasks []*TaskConfig) error {
 func (m *Manager) UpdateSchedule(enabled bool, scheduleTime string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
+	previous := *m.cfg
 	m.cfg.ScheduleEnabled = enabled
 	if scheduleTime != "" {
 		m.cfg.ScheduleTime = scheduleTime
 	}
-	return m.saveLocked()
+	if !enabled {
+		m.cfg.TodaySchedule = ""
+	}
+	if err := m.saveLocked(); err != nil {
+		*m.cfg = previous
+		return err
+	}
+	return nil
+}
+
+const TodayScheduleLayout = "2006-01-02 15:04"
+
+// TodayScheduleAt 仅返回本机当日有效的一次性计划，含到点后等待引擎空闲的计划。
+func (c Config) TodayScheduleAt(now time.Time) time.Time {
+	at, err := time.ParseInLocation(TodayScheduleLayout, c.TodaySchedule, now.Location())
+	if !c.ScheduleEnabled || err != nil || at.Format("2006-01-02") != now.Format("2006-01-02") {
+		return time.Time{}
+	}
+	return at
+}
+
+// UpdateTodaySchedule 设置或取消一次性计划，不修改每日固定时间。
+func (m *Manager) UpdateTodaySchedule(value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if value != "" {
+		now := time.Now()
+		at, err := time.ParseInLocation(TodayScheduleLayout, value, now.Location())
+		if err != nil || at.Format(TodayScheduleLayout) != value || !at.After(now) || at.Format("2006-01-02") != now.Format("2006-01-02") {
+			return fmt.Errorf("请选择今日尚未到达的执行时间")
+		}
+		if !m.cfg.ScheduleEnabled {
+			return fmt.Errorf("请先开启每日自动调度")
+		}
+		if !m.cfg.TodayScheduleAt(now).IsZero() && m.cfg.TodaySchedule != value {
+			return fmt.Errorf("今日已有调度安排，请先取消")
+		}
+	}
+	return m.saveTodayScheduleLocked(value)
+}
+
+// ClearTodaySchedule 仅清理指定计划，避免覆盖期间新保存的安排。
+func (m *Manager) ClearTodaySchedule(expected string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cfg.TodaySchedule != expected {
+		return nil
+	}
+	return m.saveTodayScheduleLocked("")
+}
+
+// ClaimScheduledRun 核对触发计划，并在引擎接管队列前持久化消费已到点的一次性安排。
+func (m *Manager) ClaimScheduledRun(daily, today string, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at := m.cfg.TodayScheduleAt(now)
+	due := !at.IsZero() && !at.After(now)
+	if !m.cfg.ScheduleEnabled || !(daily != "" && m.cfg.ScheduleTime == daily || today != "" && m.cfg.TodaySchedule == today && due) {
+		return false, nil
+	}
+	if due {
+		if err := m.saveTodayScheduleLocked(""); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (m *Manager) saveTodayScheduleLocked(value string) error {
+	previous := m.cfg.TodaySchedule
+	if previous == value {
+		return nil
+	}
+	m.cfg.TodaySchedule = value
+	if err := m.saveLocked(); err != nil {
+		m.cfg.TodaySchedule = previous
+		return err
+	}
+	return nil
 }
 
 // UpdateAuthToken 更新访问密码并落盘，传空串表示清除密码 (免密访问)；非空密码始终存储为 PBKDF2 哈希。

@@ -211,6 +211,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("POST /api/v1/queue/stop", s.handleStopQueue)
 	s.mux.HandleFunc("POST /api/v1/queue/skip-wait", s.handleSkipWait)
 	s.mux.HandleFunc("POST /api/v1/schedule", s.handleUpdateSchedule)
+	s.mux.HandleFunc("POST /api/v1/schedule/today", s.handleUpdateTodaySchedule)
 	s.mux.HandleFunc("POST /api/v1/settings", s.handleUpdateSettings)
 	s.mux.HandleFunc("POST /api/v1/auth/token", s.handleUpdateAuthToken)
 	s.mux.HandleFunc("POST /api/v1/tasks", s.handleCreateTask)
@@ -307,7 +308,7 @@ func (s *Server) handleSkipWait(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]string{"message": "已跳过刷新等待，立即开跑"})
+	s.writeJSON(w, http.StatusOK, map[string]string{"message": "已取消刷新等待"})
 }
 
 func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +327,27 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	s.engine.NotifyScheduleChanged()
 	s.writeJSON(w, http.StatusOK, map[string]string{"message": "定时调度配置已更新"})
+}
+
+func (s *Server) handleUpdateTodaySchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TodaySchedule *string `json:"today_schedule"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TodaySchedule == nil {
+		s.writeError(w, http.StatusBadRequest, "解析请求参数失败")
+		return
+	}
+	if err := s.configMgr.UpdateTodaySchedule(*req.TodaySchedule); err != nil {
+		status := http.StatusBadRequest
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			status = http.StatusInternalServerError
+		}
+		s.writeError(w, status, err.Error())
+		return
+	}
+	s.engine.NotifyScheduleChanged()
+	s.writeJSON(w, http.StatusOK, map[string]string{"message": "今日调度已更新"})
 }
 
 // handleUpdateSettings 更新局域网访问、界面主题等通用设置
