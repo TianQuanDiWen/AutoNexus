@@ -45,6 +45,8 @@ type Server struct {
 	mcpSvc       *mcpserver.Service
 	mux          *http.ServeMux
 	sessionToken string // 桌面 WebView2 进程内随机会话令牌，不落盘
+	elevated     bool   // 服务启动前设置的实际 Windows 提权状态
+	settingsMu   sync.Mutex
 	authMu       sync.Mutex
 	authFails    int // 连续认证失败次数（访问密码可能为弱口令，用于拖慢爆破）
 }
@@ -75,6 +77,9 @@ func (s *Server) SessionToken() string {
 	return s.sessionToken
 }
 
+// RequireAuthentication 在服务启动前设置高权限宿主的鉴权要求。
+func (s *Server) RequireAuthentication(elevated bool) { s.elevated = elevated }
+
 // Handler 返回 HTTP 处理器（外层包裹局域网访问令牌校验）
 func (s *Server) Handler() http.Handler {
 	return s.withAuthToken(s.mux)
@@ -90,9 +95,9 @@ func isPublicPath(p string) bool {
 //     发 no-cors POST 恰好满足「回环来源+回环 Host」，若不过此关可跨站改配置；
 //  1. 局域网开关关闭时拒绝非本机回环请求；
 //  2. 静态页面壳不含敏感数据，直接放行以承载登录框；
-//  3. 未设置访问密码时开放 (设置界面会红字提醒风险)；
+//  3. 仅普通权限宿主未设密码时开放；高权限宿主始终验证凭据；
 //  4. 已设密码时，所有请求 (含本机回环) 均须校验凭据：
-//     - 回环请求可接受内存随机会话令牌 (仅桌面 WebView2 持有，与同机低权账户隔离)；
+//     - 回环请求可接受内存随机会话令牌 (供本机桌面会话使用，不作为同一用户进程间的安全隔离)；
 //     - 或校验 PBKDF2 访问密码 (Bearer 头 / token 查询参数)。
 func (s *Server) withAuthToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,11 +115,15 @@ func (s *Server) withAuthToken(next http.Handler) http.Handler {
 			return
 		}
 		cfg := s.configMgr.Get()
+		if !isLoopback && s.elevated && cfg.AuthToken == "" {
+			s.writeError(w, http.StatusForbidden, "管理员模式请先设置访问密码，再开启局域网访问")
+			return
+		}
 		if !isLoopback && !cfg.LANEnabled {
 			s.writeError(w, http.StatusForbidden, "局域网访问已关闭，请在电脑端控制台的设置中开启")
 			return
 		}
-		if isPublicPath(r.URL.Path) || cfg.AuthToken == "" {
+		if isPublicPath(r.URL.Path) || (!s.elevated && cfg.AuthToken == "") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -274,7 +283,10 @@ func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
 
 func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.engine.GetStatus()
-	s.writeJSON(w, http.StatusOK, status)
+	s.writeJSON(w, http.StatusOK, struct {
+		engine.StatusSnapshot
+		AuthRequired bool `json:"auth_required"`
+	}{status, s.elevated})
 }
 
 func (s *Server) handleStartQueue(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +376,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "无效的主题设置，仅支持 auto/dark/light")
 		return
 	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	if s.elevated && req.LANEnabled != nil && *req.LANEnabled && s.configMgr.Get().AuthToken == "" {
+		s.writeError(w, http.StatusBadRequest, "管理员模式请先设置访问密码，再开启局域网访问")
+		return
+	}
 	if err := s.configMgr.UpdateSettings(req.LANEnabled, req.Theme); err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -381,12 +399,22 @@ func (s *Server) handleUpdateAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Token = strings.TrimSpace(req.Token)
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	if req.Token == "" {
+		if s.elevated && s.configMgr.Get().LANEnabled {
+			s.writeError(w, http.StatusBadRequest, "请先关闭局域网访问，再清除访问密码")
+			return
+		}
 		if err := s.configMgr.UpdateAuthToken(""); err != nil {
 			s.writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]string{"message": "访问密码已清除，所有设备可直接访问"})
+		message := "访问密码已清除，所有设备可直接访问"
+		if s.elevated {
+			message = "访问密码已清除，仅本机桌面可访问"
+		}
+		s.writeJSON(w, http.StatusOK, map[string]string{"message": message})
 		return
 	}
 	// 按字符数而非字节数校验，与界面文案「6~128 位」语义一致 (UTF-8 下一个汉字占 3 字节)

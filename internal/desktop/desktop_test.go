@@ -112,29 +112,51 @@ func TestBuildSessionTokenInitScript(t *testing.T) {
 	}
 }
 
-func TestPortableLogonStartupCannotRegister(t *testing.T) {
-	enabled := true
-	if _, err := updateLogonStartup("config.json", 0, &enabled); !errors.Is(err, errProtectedDeployment) {
-		t.Fatalf("expected the portable test executable to be refused before registration, got %v", err)
+func TestLogonPathRiskDoesNotModifyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := logonPathRisk(path); err == nil {
+		t.Fatal("普通用户可写目录应提示风险")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "{}" {
+		t.Fatal("风险检测不得修改配置")
 	}
 }
 
-func TestLogonStartupRequiresDeploymentPaths(t *testing.T) {
-	root, outside := t.TempDir(), t.TempDir()
-	exe := filepath.Join(root, "autonexus.exe")
-	configPath := filepath.Join(root, "config.json")
-	for _, file := range []string{exe, configPath} {
-		if err := os.WriteFile(file, nil, 0600); err != nil {
-			t.Fatal(err)
+func TestLogonRunResult(t *testing.T) {
+	failure := errors.New("timeout")
+	for _, tc := range []struct {
+		output    string
+		err       error
+		port      int
+		attempted bool
+		wantErr   bool
+	}{
+		{"off", nil, 0, false, false},
+		{"access denied", failure, 0, false, true},
+		{"run-requested", failure, 0, true, true},
+		{"warning\r\nrun-requested\r\nerror", failure, 0, true, true},
+		{"run-requested\r\n{\"Port\":18081}", nil, 18081, true, false},
+		{"run-requested\ninvalid", nil, 0, true, true},
+	} {
+		port, attempted, err := logonRunResult(tc.output, tc.err)
+		if port != tc.port || attempted != tc.attempted || (err != nil) != tc.wantErr {
+			t.Fatalf("%q: port=%d attempted=%t err=%v", tc.output, port, attempted, err)
 		}
 	}
-	if !matchesDeploymentPaths(root, exe, root, configPath) {
-		t.Fatal("expected the installed executable, working directory and config to be accepted")
-	}
-	if matchesDeploymentPaths(root, filepath.Join(outside, "autonexus.exe"), root, configPath) ||
-		matchesDeploymentPaths(root, exe, outside, configPath) ||
-		matchesDeploymentPaths(root, exe, root, filepath.Join(outside, "config.json")) {
-		t.Fatal("expected paths outside the registered deployment to be refused")
+}
+
+func TestLogonTaskKeepsWorkingDirectory(t *testing.T) {
+	root := `D:\My Tools\AutoNexus`
+	cfg := filepath.Join(root, "config.json")
+	cwd := `D:\Tasks`
+	doc := buildLogonTaskXML(filepath.Join(root, "AutoNexus.exe"), cfg, cwd, 18081, "S-1-5-21-1")
+	for _, want := range []string{filepath.Join(root, "AutoNexus.exe"), cwd, cfg, "18081", "HighestAvailable", "InteractiveToken"} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("missing %s in task XML", want)
+		}
 	}
 }
 
@@ -145,7 +167,7 @@ func TestWebViewEnvironmentPinsTrustedPaths(t *testing.T) {
 	t.Setenv("COREWEBVIEW2_MAX_INSTANCES", "1")
 	t.Setenv("PATH", "user-search-path")
 
-	restore, err := pinWebViewEnvironment("machine-runtime", "protected-data", "system-search-path")
+	restore, err := pinWebViewEnvironment("machine-runtime", "protected-data")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +176,7 @@ func TestWebViewEnvironmentPinsTrustedPaths(t *testing.T) {
 		os.Getenv("WEBVIEW2_USER_DATA_FOLDER") != "protected-data" ||
 		os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") != "" ||
 		os.Getenv("COREWEBVIEW2_MAX_INSTANCES") != "" ||
-		os.Getenv("PATH") != "system-search-path" {
+		os.Getenv("PATH") != "user-search-path" {
 		t.Fatal("expected only the trusted WebView2 startup paths during initialization")
 	}
 }

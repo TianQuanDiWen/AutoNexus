@@ -393,6 +393,12 @@ func TestEngineRunTransientAndCancelByID(t *testing.T) {
 	if err := eng.RunSingleTask("scheduled"); err != nil {
 		t.Fatal(err)
 	}
+	if err := eng.PrepareRestart(func() error {
+		t.Fatal("运行任务期间不得重启")
+		return nil
+	}); !errors.Is(err, ErrEngineBusy) {
+		t.Fatalf("expected busy restart rejection, got %v", err)
+	}
 
 	cancelDone := make(chan *executor.TaskResult, 1)
 	err = eng.RunTransient(&config.TaskConfig{
@@ -472,7 +478,13 @@ func TestEngineCloseRejectsAllStartsAndPreCancelSkipsRun(t *testing.T) {
 		t.Fatalf("pre-cancelled task unexpectedly started subprocess")
 	}
 
-	// 2. Close rejects StartQueue, RunSingleTask, and RunTransient with ErrEngineClosed.
+	// 注册取消或失败不关闭执行入口；成功后沿用 Close 的关闭语义。
+	if err := eng.PrepareRestart(func() error { return errors.New("cancelled") }); err == nil || eng.isClosedLocked() {
+		t.Fatal("注册失败不得关闭原引擎")
+	}
+	if err := eng.PrepareRestart(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	eng.Close()
 	if err := eng.StartQueue(false); !errors.Is(err, ErrEngineClosed) {
 		t.Fatalf("StartQueue after Close = %v, want ErrEngineClosed", err)

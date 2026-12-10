@@ -2,11 +2,7 @@
 
 package main
 
-import "errors"
-
-func installWindows(bool) error {
-	return errors.New("受保护安装仅支持 Windows")
-}
+func acquireInstance(bool) (func(), error) { return func() {}, nil }
 
 // IsAdmin 非 Windows 平台占位
 func IsAdmin() bool {

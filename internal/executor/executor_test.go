@@ -386,41 +386,21 @@ func TestTaskMirrorEnforcesExactMaxBytesLimit(t *testing.T) {
 	}
 }
 
-func TestRunnerSkipsZoneIdentifierForRestrictedOrMCPTasks(t *testing.T) {
+func TestRunnerSkipsZoneIdentifierForMCPTasks(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Zone.Identifier ADS check is Windows-only")
 	}
-	b := NewBroadcaster(10)
-	runner := NewRunner(b)
-
-	for _, tc := range []struct {
-		name string
-		task config.TaskConfig
-	}{
-		{
-			name: "SkipFileLog",
-			task: config.TaskConfig{ID: "ads_mcp", Name: "MCP", SkipFileLog: true},
-		},
-		{
-			name: "RestrictedToken",
-			task: config.TaskConfig{ID: "ads_rst", Name: "Rst", RestrictedToken: true},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			exePath := filepath.Join(t.TempDir(), "not_executable.dat")
-			if err := os.WriteFile(exePath, []byte("payload"), 0644); err != nil {
-				t.Fatal(err)
-			}
-			adsPath := exePath + ":Zone.Identifier"
-			if err := os.WriteFile(adsPath, []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
-			task := tc.task
-			task.Executable = exePath
-			_ = runner.Run(context.Background(), &task)
-			if _, err := os.Stat(adsPath); err != nil {
-				t.Fatalf("expected %s to remain untouched for %s, got stat err: %v", adsPath, tc.name, err)
-			}
-		})
+	exePath := filepath.Join(t.TempDir(), "not_executable.dat")
+	if err := os.WriteFile(exePath, []byte("payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	adsPath := exePath + ":Zone.Identifier"
+	if err := os.WriteFile(adsPath, []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(NewBroadcaster(10))
+	_ = runner.Run(context.Background(), &config.TaskConfig{ID: "ads_mcp", Name: "MCP", Executable: exePath, SkipFileLog: true})
+	if _, err := os.Stat(adsPath); err != nil {
+		t.Fatalf("MCP task must preserve Zone.Identifier: %v", err)
 	}
 }

@@ -94,6 +94,7 @@ type Engine struct {
 	transientCancels map[string]context.CancelFunc
 	transientWg      sync.WaitGroup
 
+	schedulerDone         chan struct{}
 	scheduleReloadChan    chan struct{}
 	stopSchedulerChan     chan struct{}
 	scheduleRetryInterval time.Duration
@@ -110,13 +111,17 @@ func NewEngine(cfgMgr *config.Manager, runner *executor.Runner, b *executor.Broa
 		lastResults:           make([]*executor.TaskResult, 0),
 		transientCancels:      make(map[string]context.CancelFunc),
 		skipWaitChan:          make(chan struct{}, 1),
+		schedulerDone:         make(chan struct{}),
 		scheduleReloadChan:    make(chan struct{}, 1),
 		stopSchedulerChan:     make(chan struct{}),
 		scheduleRetryInterval: defaultScheduleRetryInterval,
 		scheduleRetryMaxWait:  defaultScheduleRetryMaxWait,
 	}
 
-	go eng.schedulerLoop()
+	go func() {
+		defer close(eng.schedulerDone)
+		eng.schedulerLoop()
+	}()
 	return eng
 }
 
@@ -126,6 +131,23 @@ func (e *Engine) NotifyScheduleChanged() {
 	case e.scheduleReloadChan <- struct{}{}:
 	default:
 	}
+}
+
+// PrepareRestart 仅在空闲时注册登录任务，成功后关闭执行入口，失败继续运行。
+func (e *Engine) PrepareRestart(register func() error) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.checkCanStartLocked("无法重启"); err != nil {
+		return err
+	}
+	if len(e.transientCancels) != 0 {
+		return errors.New("临时命令正在运行，请结束后重试")
+	}
+	if err := register(); err != nil {
+		return err
+	}
+	close(e.stopSchedulerChan)
+	return nil
 }
 
 // Close 停止后台调度器、中止队列并等待所有临时命令清理（幂等）。
@@ -140,6 +162,9 @@ func (e *Engine) Close() {
 	e.mu.Unlock()
 	_ = e.StopQueue()
 	e.transientWg.Wait()
+	if e.schedulerDone != nil {
+		<-e.schedulerDone
+	}
 }
 
 func (e *Engine) isClosedLocked() bool {

@@ -14,5 +14,6 @@ type Config struct {
 	PortOverride int
 	OnStopQueue  func()
 	OnExit       func()
+	OnRestart    func(func() error) error
 	OnReady      func() string // 启动业务服务并返回本机会话令牌。
 }

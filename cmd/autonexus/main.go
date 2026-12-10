@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -30,33 +32,114 @@ func main() {
 }
 
 func run() error {
-	cfgPath := flag.String("config", "config.json", "配置文件存储路径")
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cfgPath := flag.String("config", filepath.Join(filepath.Dir(exe), "config.json"), "配置文件存储路径")
 	portFlag := flag.Int("port", 0, "自定义服务端口 (默认使用配置文件设置)")
 	noElevate := flag.Bool("no-elevate", false, "禁止自动尝试请求 Windows 管理员特权")
 	noUI := flag.Bool("no-ui", false, "无头后台运行模式 (不创建桌面独立窗口与托盘)")
 	debugUI := flag.Bool("debug-ui", false, "启用桌面端 WebView2 开发者工具与右键菜单")
 	startInTray := flag.Bool("start-in-tray", false, "启动后收至系统托盘")
-	install := flag.Bool("install", false, "部署到受保护的 Windows 安装目录")
+	logonAction := flag.String("logon-action", "", "内部登录任务操作")
+	logonUser := flag.String("logon-user", "", "内部登录任务账号")
 	flag.Parse()
+	admin := IsAdmin()
+	wantElevation := !*noElevate && !admin
 
-	if *install {
-		if err := installWindows(*noElevate); err != nil {
-			desktop.ShowStartupError("AutoNexus 安装失败", err.Error())
+	if *logonAction != "" {
+		if err := desktop.ChangeLogon(*logonAction, *cfgPath, *portFlag, *logonUser); err != nil {
+			desktop.ShowStartupError("AutoNexus 登录任务操作失败", err.Error())
 			return err
 		}
 		return nil
 	}
 
-	// 普通桌面只在已登记的受保护部署中请求提权。
-	if !*noElevate && !IsAdmin() && (*noUI || desktop.IsProtectedDeployment(*cfgPath)) {
-		fmt.Println("检测到当前以普通权限运行，正在以管理员特权启动总控服务，以确保整套自动化流程零弹窗打扰...")
+	// 手动重复打开先恢复窗口，不能先请求提权。
+	if !*noUI && !*startInTray {
+		if result, _ := desktop.RestoreExistingWindow(desktopWindowTitle); result == desktop.ExistingWindowRestored {
+			return nil
+		}
+	}
+	// 兼容尚未使用命名互斥对象的旧实例，提权前先做只读端口探活。
+	if wantElevation && probeConfiguredStartup(*cfgPath, *portFlag) != startupUnknown {
+		if *startInTray && !*noUI {
+			return nil
+		}
+		return startupNotice("AutoNexus 已在运行或正在启动。", *noUI)
+	}
+	releaseInstance, err := acquireInstance(*startInTray && admin)
+	if err != nil {
+		if !*noUI && !*startInTray {
+			if result, _ := desktop.RestoreExistingWindow(desktopWindowTitle); result == desktop.ExistingWindowRestored {
+				return nil
+			}
+		}
+		if *startInTray && !*noUI {
+			return nil
+		}
+		return startupNotice("AutoNexus 无法取得单实例运行权："+err.Error(), *noUI)
+	}
+	// 只有默认手动启动才能复用已注册任务，显式参数保持原语义。
+	if wantElevation {
+		if flag.NFlag() == 0 {
+			releaseInstance()
+			port, attempted, err := desktop.StartRegisteredLogon()
+			if err != nil {
+				if attempted {
+					return startupNotice("登录任务已请求启动，结果未确认："+err.Error(), *noUI)
+				}
+				desktop.ShowStartupError("AutoNexus 登录任务查询失败", "无法查询适用的登录任务，将继续正常启动："+err.Error())
+			}
+			if port > 0 {
+				return restoreScheduledStartup(port)
+			}
+			releaseInstance, err = acquireInstance(false)
+			if err != nil {
+				return startupNotice("AutoNexus 正在启动或已运行。", *noUI)
+			}
+		}
+		releaseInstance()
 		if err := RerunAsAdmin(); err != nil {
 			fmt.Printf("自动提权启动失败，降级以当前权限继续运行: %v\n", err)
+			releaseInstance, err = acquireInstance(false)
+			if err != nil {
+				return startupNotice("AutoNexus 正在启动或已运行。", *noUI)
+			}
 		} else {
 			return nil
 		}
 	}
+	defer func() {
+		if releaseInstance != nil {
+			releaseInstance()
+		}
+	}()
 
+	explicitConfig := false
+	flag.Visit(func(f *flag.Flag) { explicitConfig = explicitConfig || f.Name == "config" })
+	if *cfgPath == "" {
+		*cfgPath = "config.json"
+	}
+	*cfgPath, err = filepath.Abs(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	if !explicitConfig {
+		legacy, err := filepath.Abs("config.json")
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(legacy, *cfgPath) {
+			if _, err := os.Stat(*cfgPath); errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(legacy); err == nil {
+					return startupNotice("发现旧工作目录配置："+legacy+"，请使用 -config 明确指定，避免新建空配置。", *noUI)
+				}
+			}
+		}
+	}
 	// 1. 初始化配置
 	cfgMgr, err := config.NewManager(*cfgPath)
 	if err != nil {
@@ -134,17 +217,22 @@ func run() error {
 	}()
 
 	var eng *engine.Engine
+	var srv *server.Server
 	startRuntime := func() string {
 		broadcaster := executor.NewBroadcaster(1000)
+		logDir := filepath.Join(filepath.Dir(cfgMgr.FilePath()), "logs")
+		broadcaster.SetLogDir(logDir)
 		runner := executor.NewRunner(broadcaster)
 		eng = engine.NewEngine(cfgMgr, runner, broadcaster)
-		srv := server.NewServer(cfgMgr, eng, broadcaster)
-		srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger("")))
+		srv = server.NewServer(cfgMgr, eng, broadcaster)
+		srv.RequireAuthentication(runtime.GOOS == "windows" && admin)
+		srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger(filepath.Join(logDir, "mcp-audit.jsonl"))))
 		startup.setReady(srv.Handler())
 		printBanner(port, &cfg)
 		return srv.SessionToken()
 	}
 
+	var restartPort int
 	var runErr error
 	if *noUI {
 		// 纯后台模式：阻塞等待系统信号
@@ -166,6 +254,22 @@ func run() error {
 			StartInTray:  *startInTray,
 			ConfigPath:   *cfgPath,
 			PortOverride: *portFlag,
+			OnRestart: func(register func() error) error {
+				return eng.PrepareRestart(func() error {
+					if err := register(); err != nil {
+						return err
+					}
+					port, _, err := desktop.StartRegisteredLogon()
+					if err != nil {
+						return fmt.Errorf("登录任务已注册，但启动请求失败，保留原实例: %w", err)
+					}
+					if port == 0 {
+						return errors.New("登录任务已注册，但未能启动，保留原实例")
+					}
+					restartPort = port
+					return nil
+				})
+			},
 			OnReady: func() string {
 				token := startRuntime()
 				go func() {
@@ -187,7 +291,7 @@ func run() error {
 			// 托盘每次弹出菜单时实时读取配置：运行时切换局域网开关即刻反映到地址入口显隐
 			OnLANURL: func() string {
 				c := cfgMgr.Get()
-				if !c.LANEnabled {
+				if !c.LANEnabled || (runtime.GOOS == "windows" && admin && c.AuthToken == "") {
 					return ""
 				}
 				return getPrimaryLANURL(port)
@@ -223,8 +327,19 @@ func run() error {
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("HTTP 服务停机超时: %v", err)
+		if restartPort > 0 {
+			// 停机超时时由进程退出释放互斥对象，避免剩余请求与新实例并行写入。
+			releaseInstance = nil
+			desktop.ShowStartupError("AutoNexus 重启未完成", "旧服务停机超时，请重新打开 AutoNexus 检查运行状态。")
+			return err
+		}
 	}
 	fmt.Println("AutoNexus 服务已安全退出。")
+	if restartPort > 0 {
+		releaseInstance()
+		releaseInstance = nil
+		return restoreScheduledStartup(restartPort)
+	}
 	return runErr
 }
 
@@ -272,7 +387,11 @@ func printBanner(port int, cfg *config.Config) {
 			}
 		}
 		if cfg.AuthToken == "" {
-			fmt.Println(" ⚠ 安全提醒:  局域网访问已开放且未设置访问密码，建议在网页「设置」中配置")
+			if runtime.GOOS == "windows" && IsAdmin() {
+				fmt.Println(" 局域网控制台暂不可访问：管理员模式需要访问密码")
+			} else {
+				fmt.Println(" ⚠ 安全提醒:  局域网访问已开放且未设置访问密码，建议在网页「设置」中配置")
+			}
 		}
 		fmt.Println(" 提示: 手机或平板处于同一 Wi-Fi 下直接浏览器打开即可")
 	} else {
@@ -280,9 +399,9 @@ func printBanner(port int, cfg *config.Config) {
 	}
 	fmt.Println("--------------------------------------------------")
 	if IsAdmin() {
-		fmt.Println(" 运行权限:    [管理员权限 Administrator] (全套自动化静默无弹窗)")
+		fmt.Println(" 运行权限:    [管理员权限] (子任务继承宿主权限)")
 	} else {
-		fmt.Println(" 运行权限:    [普通权限] (如子任务需提权可能被 UAC 拦截)")
+		fmt.Println(" 运行权限:    [普通权限] (部分任务可能受权限限制)")
 	}
 	fmt.Println(" 控制: 支持桌面独立窗口与右下角托盘常驻，按 Ctrl+C 安全退出")
 	fmt.Println("==================================================")

@@ -38,12 +38,11 @@ type TaskConfig struct {
 	MaaEntryAliases     map[string]string `json:"maa_entry_aliases,omitempty"`  // MXU 任务条目显示名映射 (entry_id -> 显示名)；只存 AutoNexus 自身配置，绝不写第三方文件
 
 	// 运行时注入字段（仅用于受控临时任务，绝不落盘）
-	RestrictedToken bool              `json:"-"`
-	MinimalEnv      bool              `json:"-"`
-	ExtraEnv        map[string]string `json:"-"`
-	SkipFileLog     bool              `json:"-"`
-	HideConsole     bool              `json:"-"`
-	OutputEncoding  string            `json:"-"`
+	MinimalEnv     bool              `json:"-"`
+	ExtraEnv       map[string]string `json:"-"`
+	SkipFileLog    bool              `json:"-"`
+	HideConsole    bool              `json:"-"`
+	OutputEncoding string            `json:"-"`
 }
 
 const (
@@ -108,6 +107,25 @@ func DefaultConfig() *Config {
 		},
 		Tasks: []*TaskConfig{},
 	}
+}
+
+// ReadStartupPort 只读启动端口，不创建或迁移配置。
+func ReadStartupPort(path string) (int, error) {
+	cfg := struct{ Port int }{Port: DefaultConfig().Port}
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return 0, err
+		}
+	} else if !os.IsNotExist(err) {
+		return 0, err
+	}
+	if cfg.Port == 0 {
+		cfg.Port = DefaultConfig().Port
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return 0, fmt.Errorf("无效的启动端口: %d", cfg.Port)
+	}
+	return cfg.Port, nil
 }
 
 // Manager 配置管理器，支持线程安全读写与保存
@@ -860,6 +878,7 @@ func (m *Manager) DeleteTask(taskID string) error {
 }
 
 func (m *Manager) saveLocked() error {
+
 	dir := filepath.Dir(m.filePath)
 	if dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0755); err != nil {

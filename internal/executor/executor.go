@@ -64,8 +64,8 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 	r.broadcaster.EmitSystemLog(task.ID, fmt.Sprintf(">>> 准备启动任务 [%s] (%s)", task.Name, exePath))
 
 	// 解除 Windows 下载文件锁定，防止系统弹出 "打开文件 - 安全警告"
-	// MCP 临时命令（SkipFileLog）与受限任务跳过该操作，避免额外修改目标文件 ADS。
-	if runtime.GOOS == "windows" && !task.RestrictedToken && !task.SkipFileLog {
+	// MCP 临时命令（SkipFileLog）跳过该操作，避免额外修改目标文件 ADS。
+	if runtime.GOOS == "windows" && !task.SkipFileLog {
 		_ = os.Remove(exePath + ":Zone.Identifier")
 	}
 
@@ -111,17 +111,6 @@ func (r *Runner) Run(ctx context.Context, task *config.TaskConfig) (res *TaskRes
 	// 注入环境变量：若启用 MinimalEnv（受控任务）仅保留最小系统必需变量，避免泄露宿主敏感环境变量；
 	// 同时注入 Python 无缓冲与 UTF-8 编码环境变量，并叠加 ExtraEnv（例如将 APPDATA/TEMP 重定向到受控作业目录）。
 	cmd.Env = buildTaskEnv(task)
-
-	if task.RestrictedToken {
-		cleanupToken, err := procjob.ApplyRestrictedToken(cmd)
-		if err != nil {
-			res.ErrorMsg = fmt.Sprintf("创建受限执行令牌失败（已拒绝无降权启动）: %v", err)
-			r.broadcaster.EmitSystemLog(task.ID, res.ErrorMsg)
-			res.Duration = time.Since(startTime)
-			return res
-		}
-		defer cleanupToken()
-	}
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {

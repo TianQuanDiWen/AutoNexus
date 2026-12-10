@@ -9,6 +9,32 @@ import (
 	"time"
 )
 
+func TestReadStartupPort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if port, err := ReadStartupPort(path); err != nil || port != DefaultConfig().Port {
+		t.Fatalf("默认端口: %d, %v", port, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("只读探活不得创建配置")
+	}
+	raw := []byte(`{"port":18081,"tasks":[]}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if port, err := ReadStartupPort(path); err != nil || port != 18081 {
+		t.Fatalf("配置端口: %d, %v", port, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, raw) {
+		t.Fatal("只读探活不得修改配置")
+	}
+	if err := os.WriteFile(path, []byte(`{"port":-1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadStartupPort(path); err == nil {
+		t.Fatal("无效端口不得启动任务")
+	}
+}
+
 func TestUpdateTaskMAABindingPreservesOtherFields(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	mgr, err := NewManager(path)

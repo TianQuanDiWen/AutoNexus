@@ -341,8 +341,13 @@ func Run(cfg Config) error {
 		cfg.Title = "AutoNexus 自动化总控平台"
 	}
 
-	w, err := newDesktopWebView(cfg.ConfigPath, webview2.WebViewOptions{
-		Debug: cfg.Debug,
+	dataPath, err := webViewDataPath()
+	if err != nil {
+		return err
+	}
+	w, err := newDesktopWebView(webview2.WebViewOptions{
+		DataPath: dataPath,
+		Debug:    cfg.Debug,
 		WindowOptions: webview2.WindowOptions{
 			Title:  cfg.Title,
 			Width:  cfg.Width,
@@ -404,13 +409,12 @@ func Run(cfg Config) error {
 	oldProc, _ := setWindowLongPtr(hwnd, GWLP_WNDPROC, newCallback)
 	app.oldWndProc = oldProc
 
-	if cfg.OnReady != nil {
-		app.sessionToken = cfg.OnReady()
-	}
-
-	// 添加系统托盘图标
+	// 先完成托盘初始状态，再开放业务探活，避免手动恢复后又被隐藏。
 	if app.addTrayIcon() && cfg.StartInTray {
 		_, _, _ = procShowWindow.Call(hwnd, SW_HIDE)
+	}
+	if cfg.OnReady != nil {
+		app.sessionToken = cfg.OnReady()
 	}
 
 	// 网页端把解析后的主题 (含跟随系统的实时变化) 推送到原生侧，标题栏即刻同步

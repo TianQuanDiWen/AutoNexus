@@ -12,9 +12,6 @@ func Run(cfg Config) error {
 	return errors.New("桌面 GUI 仅支持在 Windows 平台运行")
 }
 
-// IsProtectedDeployment 在非 Windows 平台始终返回 false。
-func IsProtectedDeployment(string) bool { return false }
-
 // TerminateActiveApp 非 Windows 平台空实现
 func TerminateActiveApp() bool { return false }
 
@@ -26,4 +23,10 @@ func RestoreExistingWindow(title string) (ExistingWindowResult, error) {
 // ShowStartupError writes startup failures to stderr on non-Windows platforms.
 func ShowStartupError(title, message string) {
 	log.Printf("%s: %s", title, message)
+}
+
+func StartRegisteredLogon() (int, bool, error) { return 0, false, nil }
+
+func ChangeLogon(string, string, int, string) error {
+	return errors.New("登录任务仅支持 Windows")
 }

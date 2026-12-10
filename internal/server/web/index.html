@@ -350,7 +350,7 @@
       <div class="modal-title">设置<button class="btn btn-secondary btn-sm" onclick="closeSettingsModal()">✕</button></div>
       <div id="logonStartupSetting" hidden>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--card-border);">
-          <span>以管理员权限登录自启<small id="logonStartupHint" role="status" style="display:block;color:var(--text-muted);">正在读取登录自启状态…</small></span>
+          <span>以管理员权限登录自启<small id="logonStartupHint" role="status" style="display:block;color:var(--text-muted);overflow-wrap:anywhere;">正在读取登录自启状态…</small></span>
           <label class="switch"><input type="checkbox" id="chkLogonStartup" aria-label="以管理员权限登录自启" aria-describedby="logonStartupHint" onchange="updateLogonStartup(this.checked)" disabled><span class="slider"></span></label>
         </div>
       </div>
@@ -400,7 +400,7 @@
               <option value="L0">L0 - 只读观测（查设备/调度/日志/读授权目录）</option>
               <option value="L1">L1 - 授权目录读写（可修改 rw 目录文件）</option>
               <option value="L2">L2 - 触发和调整授权任务（已有任务按宿主权限运行）</option>
-              <option value="L3">L3 - 宿主机完全托管（可修改任务程序和参数，并以宿主权限执行命令）</option>
+              <option value="L3">L3 - 完全信任（继承宿主实际权限，可执行任意命令）</option>
             </select>
             <small class="mcp-sub">在任务编辑中勾选「允许 Agent 调用」，即可授予 L2 访问权限。</small>
           </div>

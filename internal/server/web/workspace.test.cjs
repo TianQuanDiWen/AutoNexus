@@ -41,6 +41,7 @@ test('non-JSON API failures show the HTTP status', async () => {
 
 test('autostart settings use the desktop session and keep the last state on failure', async () => {
   let onResult;
+  let task = {status: 'off'};
   const { context, elements } = workspace(undefined, {
     crypto: require('node:crypto'),
     window: {
@@ -48,7 +49,7 @@ test('autostart settings use the desktop session and keep the last state on fail
       removeEventListener() { onResult = undefined; },
       __autonexusLogonStartup: async (token, id, enabled) => {
         assert.equal(token, 'desktop-session');
-        onResult({detail: enabled ? {id, error: 'access denied'} : {id, status: 'off'}});
+        onResult({detail: enabled ? {id, error: 'access denied'} : {id, ...task}});
       },
     },
   });
@@ -63,6 +64,15 @@ test('autostart settings use the desktop session and keep the last state on fail
   await context.updateLogonStartup(true);
   assert.equal(toggle.checked, false);
   assert.equal(toggle.disabled, false);
+  task = {status: 'on', binding: '配置：D:/Other/config.json；端口：18081（指定）'};
+  await context.updateLogonStartup();
+  assert.equal(toggle.checked, true);
+  assert.match(elements.get('logonStartupHint').textContent, /D:\/Other\/config\.json；端口：18081/);
+  task = {error: '无法读取当前账号登录任务状态'};
+  await context.updateLogonStartup();
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, true);
+  assert.match(elements.get('logonStartupHint').textContent, /无法读取/);
 });
 
 test('idle control bar shows runnable count and hides empty runtime details', () => {
@@ -112,6 +122,10 @@ test('connection indicator distinguishes status failure from log reconnection', 
   vm.runInContext('logConnected=true; updateConnectionIndicator();', context);
   assert.equal(elements.get('wsText').textContent, '已连接');
   assert.equal(elements.get('btnRefreshLogs').hidden, true);
+  vm.runInContext("window.__autonexusSessionToken='desktop'; latestStatus.auth_required=false; updateConnectionIndicator();", context);
+  assert.match(elements.get('wsText').textContent, /普通权限，部分任务可能受限/);
+  vm.runInContext("latestStatus.auth_required=true; updateConnectionIndicator();", context);
+  assert.equal(elements.get('wsText').textContent, '已连接');
 });
 
 test('paused log following exposes a resume action and accurate pressed state', () => {

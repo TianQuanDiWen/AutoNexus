@@ -3,98 +3,54 @@
 package main
 
 import (
-	_ "embed"
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
-	"unicode/utf16"
+	"time"
+	"unsafe"
 
-	"autonexus/internal/procjob"
 	"golang.org/x/sys/windows"
 )
 
-//go:embed install_windows.ps1
-var windowsInstaller string
-
-func installWindows(noElevate bool) error {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		if noElevate {
-			return errors.New("请以管理员身份运行 AutoNexus 安装")
+// 补充端口占用检查，避免不同端口的实例同时写入同一配置。
+func acquireInstance(wait bool) (func(), error) {
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;BU)")
+	if err != nil {
+		return nil, err
+	}
+	attrs := windows.SecurityAttributes{SecurityDescriptor: sd}
+	attrs.Length = uint32(unsafe.Sizeof(attrs))
+	// 登录任务接替旧实例时只等待既有单实例对象，不传 PID。
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		h, err := windows.CreateMutexEx(&attrs, windows.StringToUTF16Ptr(`Global\AutoNexus.Instance`), 0, windows.SYNCHRONIZE)
+		if err == nil {
+			return func() { windows.CloseHandle(h) }, nil
 		}
-		return RerunAsAdmin()
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		if !wait || !errors.Is(err, windows.ERROR_ALREADY_EXISTS) || !time.Now().Before(deadline) {
+			return nil, err
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	systemDir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return err
-	}
-	powershell := filepath.Join(systemDir, "WindowsPowerShell", "v1.0", "powershell.exe")
-	var script []byte
-	for _, unit := range utf16.Encode([]rune(windowsInstaller)) {
-		script = binary.LittleEndian.AppendUint16(script, unit)
-	}
-	cmd := exec.Command(powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(script))
-	cmd.Env = append(os.Environ(), "AUTONEXUS_INSTALL_EXE="+exe)
-	procjob.HideConsole(cmd)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("受保护安装失败: %w\n%s", err, strings.TrimSpace(string(output)))
-	}
-	root := strings.TrimSpace(string(output))
-	message := "安装完成。请从以下目录启动 autonexus.exe，再在设置中开启管理员登录自启。\n\n" + root
-	fmt.Println(message)
-	_, _ = windows.MessageBox(0, windows.StringToUTF16Ptr(message), windows.StringToUTF16Ptr("AutoNexus 安装完成"), windows.MB_OK|windows.MB_ICONINFORMATION)
-	return nil
 }
 
-// IsAdmin 检查当前进程是否具备 Administrator 管理员特权
+// IsAdmin 判断当前进程令牌是否已经提权，而非账号是否属于管理员组。
 func IsAdmin() bool {
-	var sid *windows.SID
-	err := windows.AllocateAndInitializeSid(
-		&windows.SECURITY_NT_AUTHORITY,
-		2,
-		windows.SECURITY_BUILTIN_DOMAIN_RID,
-		windows.DOMAIN_ALIAS_RID_ADMINS,
-		0, 0, 0, 0, 0, 0,
-		&sid,
-	)
-	if err != nil {
-		return false
-	}
-	defer windows.FreeSid(sid)
-
-	token := windows.Token(0)
-	member, err := token.IsMember(sid)
-	if err != nil {
-		return false
-	}
-	return member
+	return windows.GetCurrentProcessToken().IsElevated()
 }
 
-// RerunAsAdmin 以管理员权限重新启动自身，并退出当前普通进程
+// RerunAsAdmin 请求管理员启动，成功后由调用方退出。
 func RerunAsAdmin() error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 
-	var args []string
-	for _, arg := range os.Args[1:] {
-		if arg != "--no-elevate" {
-			args = append(args, arg)
-		}
-	}
-	args = append(args, "--no-elevate")
-	argsStr := windows.ComposeCommandLine(args)
+	argsStr := windows.ComposeCommandLine(append(os.Args[1:], "-no-elevate"))
 
 	verbPtr, _ := windows.UTF16PtrFromString("runas")
 	exePtr, _ := windows.UTF16PtrFromString(exe)
@@ -112,6 +68,5 @@ func RerunAsAdmin() error {
 		return fmt.Errorf("请求 Windows 管理员权限失败: %w", err)
 	}
 
-	os.Exit(0)
 	return nil
 }

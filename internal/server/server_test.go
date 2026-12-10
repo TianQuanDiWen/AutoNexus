@@ -54,6 +54,46 @@ func authedRequest(method, target string, body io.Reader, token string) *http.Re
 	return req
 }
 
+func TestElevatedHostAuthentication(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+	srv.RequireAuthentication(true)
+	check := func(method, path, body, token string, local bool, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if local {
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Host = "127.0.0.1:18080"
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s local=%t: got %d want %d: %s", method, path, local, rec.Code, want, rec.Body.String())
+		}
+		if want == 401 && rec.Header().Get("WWW-Authenticate") != `Bearer realm="autonexus"` {
+			t.Fatal("missing authentication challenge")
+		}
+	}
+	session := srv.SessionToken()
+	check("GET", "/", "", "", true, 200)
+	check("GET", "/api/v1/status", "", "", true, 401)
+	check("GET", "/ws/logs", "", "", true, 401)
+	check("POST", "/api/v1/auth/token", `{"token":"test-password"}`, "", true, 401)
+	check("GET", "/api/v1/status", "", session, true, 200)
+	check("GET", "/api/v1/status", "", session, false, 403)
+	check("POST", "/api/v1/auth/token", `{"token":"test-password"}`, session, true, 200)
+	check("GET", "/api/v1/status", "", "test-password", false, 200)
+	check("GET", "/api/v1/status", "", session, false, 401)
+	check("POST", "/api/v1/auth/token", `{"token":""}`, session, true, 400)
+	check("POST", "/api/v1/settings", `{"lan_enabled":false}`, session, true, 200)
+	check("POST", "/api/v1/auth/token", `{"token":""}`, session, true, 200)
+	check("POST", "/api/v1/settings", `{"lan_enabled":true}`, session, true, 400)
+	check("GET", "/api/v1/status", "", "", true, 401)
+	check("GET", "/api/v1/status", "", session, true, 200)
+}
+
 func TestServerAccessControl(t *testing.T) {
 	srv, cfgMgr, _ := setupTestServer(t)
 

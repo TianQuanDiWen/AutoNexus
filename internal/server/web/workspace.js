@@ -282,7 +282,8 @@ function updateControls() {
 
 function updateConnectionIndicator() {
   const text = !statusAvailable ? '状态连接中断' : !logConnected ? '日志重连中' : '已连接';
-  document.getElementById('wsText').textContent = text;
+  const limited = statusAvailable && isDesktopSession() && latestStatus.auth_required === false;
+  document.getElementById('wsText').textContent = limited ? text + ' · 普通权限，部分任务可能受限' : text;
   document.getElementById('wsDot').className = statusAvailable && logConnected ? 'dot connected' : 'dot';
   const refresh = document.getElementById('btnRefreshLogs');
   if (refresh) refresh.hidden = !logScope && logConnected;
@@ -701,7 +702,10 @@ async function updateAuthToken() {
 };
 
 async function clearAuthToken() {
-  if (!(await confirmAction('确定清除访问密码？清除后局域网内所有设备都可直接访问本控制台。'))) return;
+  const message = latestStatus.auth_required
+    ? '确定清除访问密码？清除后仅本机桌面可访问控制台。'
+    : '确定清除访问密码？清除后局域网内所有设备都可直接访问本控制台。';
+  if (!(await confirmAction(message))) return;
   try {
     await requestAPI('/api/v1/auth/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: '' }) });
     try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
@@ -735,16 +739,17 @@ async function updateLogonStartup(enabled = null) {
   row.hidden = false;
   row.dataset.pending = 'true';
   toggle.disabled = true;
+  const previousHint = hint.textContent.split('\n')[0];
   hint.textContent = enabled === null ? '正在读取开机自启状态…' : '正在更新开机自启…';
   try {
     const id = crypto.randomUUID();
-    const status = await new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       const event = 'autonexus:logon-startup';
       const finish = ({detail}) => {
         if (detail.id !== id) return;
         window.removeEventListener(event, finish);
-        if (detail.error) reject(detail.error);
-        else resolve(detail.status);
+        if (detail.error) reject({message: detail.error, status: detail.status, binding: detail.binding});
+        else resolve(detail);
       };
       window.addEventListener(event, finish);
       window.__autonexusLogonStartup(window.__autonexusSessionToken, id, enabled).catch(error => {
@@ -752,15 +757,16 @@ async function updateLogonStartup(enabled = null) {
         reject(error);
       });
     });
-    toggle.checked = status === 'on';
+    toggle.checked = result.status === 'on';
     toggle.disabled = false;
-    hint.textContent = '登录 Windows 后启动，启动后收至托盘。MCP 继承宿主权限。';
+    hint.textContent = (result.binding ? '当前账号登录任务 · ' + result.binding + '。' : '当前账号未启用适用的登录任务。') + '登录 Windows 后收至托盘，MCP 继承宿主权限。';
   } catch (error) {
     if (enabled !== null) {
-      toggle.checked = !enabled;
+      toggle.checked = error.status ? error.status === 'on' : !enabled;
       toggle.disabled = false;
     }
-    hint.textContent = typeof error === 'string' ? error : (error.message || '无法更新开机自启状态');
+    const message = typeof error === 'string' ? error : (error.message || '无法更新开机自启状态');
+    hint.textContent = error.binding ? '当前账号登录任务 · ' + error.binding + '。' + message : enabled === null ? message : previousHint + '\n' + message;
   } finally {
     delete row.dataset.pending;
   }
@@ -1068,8 +1074,9 @@ function updateSecurityHint() {
   const lanOn = !!(latestStatus && latestStatus.lan_enabled);
   const hasPassword = !!(latestStatus && latestStatus.auth_token_set);
   warn.style.display = lanOn && !hasPassword ? 'block' : 'none';
+  warn.textContent = latestStatus.auth_required ? '管理员模式下，局域网访问必须设置密码。' : '⚠ 已开启局域网访问但未设置访问密码：同一网络下的任何设备都能打开并操作本控制台';
   const hint = document.getElementById('authSetHint');
-  if (hint) hint.textContent = hasPassword ? '已设置访问密码' : '未设置访问密码';
+  if (hint) hint.textContent = hasPassword ? '已设置访问密码' : (latestStatus.auth_required ? '仅本机桌面可访问，浏览器需设置访问密码' : '未设置访问密码');
   const clearBtn = document.getElementById('btnClearToken');
   if (clearBtn) clearBtn.style.display = hasPassword ? '' : 'none';
 }

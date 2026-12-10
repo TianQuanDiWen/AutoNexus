@@ -18,68 +18,49 @@ import (
 var (
 	webViewVersion       = regexp.MustCompile(`^[0-9]+(\.[0-9]+){3}$`)
 	regOverridePredefKey = windows.NewLazySystemDLL("advapi32.dll").NewProc("RegOverridePredefKey")
-	setDllDirectory      = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetDllDirectoryW")
 )
 
-func newDesktopWebView(configPath string, opts webview2.WebViewOptions) (view webview2.WebView, err error) {
+// 浏览器子进程使用普通权限，数据目录须允许当前用户正常读写。
+func webViewDataPath() (string, error) {
+	root, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	if err != nil {
+		return "", err
+	}
+	profile := "WebView2"
+	if windows.GetCurrentProcessToken().IsElevated() {
+		profile = "WebView2-Admin"
+	}
+	return filepath.Join(root, "AutoNexus", profile), nil
+}
+
+func newDesktopWebView(opts webview2.WebViewOptions) (view webview2.WebView, err error) {
+	// go-webview2 优先按名称加载 DLL，失败后使用内嵌加载器。
+	// 将默认搜索范围限制为 System32，排除 EXE 目录及 PATH。
+	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32); err != nil {
+		return nil, fmt.Errorf("设置安全 DLL 搜索路径失败: %w", err)
+	}
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return webview2.NewWithOptions(opts), nil
 	}
 
-	root, _, err := protectedDeployment(configPath)
-	if err != nil {
-		return nil, errors.New("管理员桌面需要受保护的 Windows 安装。请运行 autonexus.exe -install，或以普通权限打开便携版")
-	}
+	// 当前依赖内嵌 SDK 1.0.992.28，尚未验证其高权限加载行为。
+	// 实机验证前保留机器级 Runtime 检查和原有隔离措施。
 	browser, err := machineWebViewRuntime()
 	if err != nil {
 		return nil, fmt.Errorf("管理员桌面需要机器级 WebView2 Runtime: %w", err)
 	}
-	opts.DataPath = filepath.Join(root, "WebView2")
-	if err := os.Mkdir(opts.DataPath, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	if err := winsec.CheckReparsePointChain(root, opts.DataPath); err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(opts.DataPath)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, errors.New("WebView2 数据路径必须是目录")
-	}
-
-	systemDir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return nil, err
-	}
-	restoreEnvironment, err := pinWebViewEnvironment(browser, opts.DataPath, systemDir)
+	restoreEnvironment, err := pinWebViewEnvironment(browser, opts.DataPath)
 	if err != nil {
 		return nil, err
 	}
 	defer restoreEnvironment()
-	// WebView 包先按文件名查找 WebView2Loader.dll。应用目录受保护，PATH 仅包含 System32。
-	// 初始化期间将 DLL 搜索目录设为空字符串，排除当前工作目录。
-	if err := windows.SetDllDirectory(""); err != nil {
-		return nil, err
-	}
-	defer func() {
-		if result, _, restoreErr := setDllDirectory.Call(0); result == 0 {
-			if view != nil {
-				view.Destroy()
-				view = nil
-			}
-			err = errors.Join(err, fmt.Errorf("恢复 DLL 搜索顺序失败: %w", restoreErr))
-		}
-	}()
 
-	key, err := registry.OpenKey(registry.LOCAL_MACHINE, deploymentRegistryPath, registry.READ|registry.WOW64_64KEY)
+	// 复用只读的机器级注册表项，手动提权启动无需安装登记。
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows`, registry.READ|registry.WOW64_64KEY)
 	if err != nil {
 		return nil, err
 	}
 	defer key.Close()
-	// 加载器查阅 HKLM 后仍可能读取 HKCU。同步初始化 WebView 时，只在当前进程内将 HKCU
-	// 映射到仅管理员可写的注册表项，用户和系统策略保持原样。
 	if err := overrideWebViewCurrentUser(key); err != nil {
 		return nil, err
 	}
@@ -129,17 +110,16 @@ func machineWebViewRuntime() (string, error) {
 	return browser, nil
 }
 
-func pinWebViewEnvironment(browser, data, systemDir string) (func(), error) {
+func pinWebViewEnvironment(browser, data string) (func(), error) {
 	fixed := []struct{ name, value string }{
 		{"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", browser},
 		{"WEBVIEW2_USER_DATA_FOLDER", data},
-		{"PATH", systemDir},
 	}
 	var previous []string
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
 		upper := strings.ToUpper(name)
-		if upper == "PATH" || strings.HasPrefix(upper, "WEBVIEW2_") || strings.HasPrefix(upper, "COREWEBVIEW2_") {
+		if strings.HasPrefix(upper, "WEBVIEW2_") || strings.HasPrefix(upper, "COREWEBVIEW2_") {
 			previous = append(previous, entry)
 		}
 	}

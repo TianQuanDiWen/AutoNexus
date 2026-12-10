@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"autonexus/internal/config"
 	"autonexus/internal/desktop"
 )
 
@@ -58,6 +59,32 @@ func (h *startupHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Retry-After", "1")
 	http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+}
+
+// 读取端口但不初始化配置，避免重复打开时写入文件或先弹 UAC。
+func probeConfiguredStartup(path string, port int) startupState {
+	if port <= 0 {
+		var err error
+		port, err = config.ReadStartupPort(path)
+		if err != nil {
+			return startupUnknown
+		}
+	}
+	return probeAutoNexusService(nil, fmt.Sprintf("http://127.0.0.1:%d", port))
+}
+
+// 等待任务计划启动完成，再复用现有窗口恢复入口。
+func restoreScheduledStartup(port int) error {
+	url := fmt.Sprintf("http://127.0.0.1:%d", port)
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		if probeAutoNexusService(nil, url) == startupReady {
+			if result, _ := desktop.RestoreExistingWindow(desktopWindowTitle); result == desktop.ExistingWindowRestored {
+				return nil
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return startupNotice("已请求 Windows 登录任务启动，但未确认桌面就绪，请检查任务计划或托盘。", false)
 }
 
 func probeAutoNexusService(client *http.Client, baseURL string) startupState {
