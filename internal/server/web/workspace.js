@@ -31,25 +31,42 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// ---- 访问密码：桌面 WebView 经进程内存会话令牌认证；浏览器首次输入密码后缓存到 localStorage ----
+// ---- 本地启动会话仅保存在当前浏览器窗口的 sessionStorage ----
 const TOKEN_KEY = 'autonexus_token';
-function isDesktopSession() {
-  try {
-    return typeof window !== 'undefined' && !!window.__autonexusSessionToken;
-  } catch (e) {
-    return false;
-  }
+const SESSION_KEY = 'autonexus_local_session';
+function getSessionToken() {
+  try { return sessionStorage.getItem(SESSION_KEY) || ''; } catch { return ''; }
+}
+function isDesktopSession() { return !!getSessionToken(); }
+function clearDesktopSession() {
+  try { sessionStorage.removeItem(SESSION_KEY); } catch {}
 }
 function getAuthToken() {
-  try {
-    if (typeof window !== 'undefined' && window.__autonexusSessionToken) {
-      return window.__autonexusSessionToken;
-    }
-  } catch (e) {}
-  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  if (isDesktopSession()) return getSessionToken();
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
 }
 
-// ---- 界面主题：模式来自服务端配置 (auto/dark/light)，auto 经 matchMedia 跟随系统并同步原生标题栏 ----
+async function initConsoleSession() {
+  const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
+  if (!ticket) return false;
+  // 先清除地址栏中的一次性票据，再兑换会话；刷新时复用 sessionStorage。
+  history.replaceState(null, '', location.pathname + location.search);
+  clearDesktopSession();
+  try {
+    const res = await fetch('/api/v1/auth/exchange', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ticket})
+    });
+    if (!res.ok) throw new Error('登录票据无效');
+    const data = await res.json();
+    sessionStorage.setItem(SESSION_KEY, data.session_token);
+  } catch {
+    notifyUser('本地登录失败，请从托盘重新打开或输入访问密码', true);
+  }
+  return true;
+}
+
+// ---- 界面主题：auto 经 matchMedia 跟随系统 ----
 function applyTheme() {
   const mode = (latestStatus && latestStatus.theme) || 'auto';
   let dark = mode === 'dark';
@@ -58,7 +75,6 @@ function applyTheme() {
   }
   const resolved = dark ? 'dark' : 'light';
   try { document.documentElement.dataset.theme = resolved; } catch (e) {}
-  if (window.__autonexusSetTheme) { try { window.__autonexusSetTheme(resolved); } catch (e) {} }
   return resolved;
 }
 if (window.matchMedia) {
@@ -72,7 +88,7 @@ function showAuthGate() {
     overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(10,12,20,.97);display:flex;align-items:center;justify-content:center;padding:24px;';
     overlay.innerHTML = '<div style="width:min(92vw,380px);background:#161a26;border:1px solid #2a3042;border-radius:14px;padding:28px;color:#e5e7eb;text-align:center;">'
       + '<div style="font-size:18px;font-weight:600;margin-bottom:6px;">访问验证</div>'
-      + '<div style="font-size:13px;color:#9aa3b5;margin-bottom:18px;line-height:1.7;">输入访问密码进入控制台</div>'
+      + '<div style="font-size:13px;color:#9aa3b5;margin-bottom:18px;line-height:1.7;">输入访问密码，或从 AutoNexus 托盘重新打开</div>'
       + '<input id="authGateInput" type="password" placeholder="访问密码" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #2a3042;background:#0d101a;color:#e5e7eb;font-size:14px;outline:none;">'
       + '<div id="authGateError" style="min-height:18px;font-size:12px;color:#f87171;margin:8px 0;"></div>'
       + '<button id="authGateSubmit" style="width:100%;padding:10px;border:none;border-radius:8px;background:#3b82f6;color:#fff;font-size:14px;cursor:pointer;">进入控制台</button>'
@@ -226,7 +242,10 @@ async function requestAPI(url, options = {}) {
   const response = await fetch(url, options);
   let data;
   try { data = await response.json(); } catch { data = {}; }
-  if (response.status === 401) showAuthGate();
+  if (response.status === 401) {
+    clearDesktopSession();
+    showAuthGate();
+  }
   if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
   return data;
 }
@@ -390,7 +409,9 @@ function renderStatus(data) {
 
 async function fetchStatus() {
   try {
-    renderStatus(await requestAPI('/api/v1/status'));
+    const status = await requestAPI('/api/v1/status');
+    if (status.local_session === false) clearDesktopSession();
+    renderStatus(status);
     updateSecurityHint();
     applyTheme();
     updateConnectionIndicator();
@@ -731,7 +752,7 @@ function closeSettingsModal() {
 };
 
 async function updateLogonStartup(enabled = null) {
-  if (!window.__autonexusSessionToken || typeof window.__autonexusLogonStartup !== 'function') return;
+  if (!isDesktopSession()) return;
   const row = document.getElementById('logonStartupSetting');
   if (row.dataset.pending) return;
   const toggle = document.getElementById('chkLogonStartup');
@@ -742,30 +763,27 @@ async function updateLogonStartup(enabled = null) {
   const previousHint = hint.textContent.split('\n')[0];
   hint.textContent = enabled === null ? '正在读取开机自启状态…' : '正在更新开机自启…';
   try {
-    const id = crypto.randomUUID();
-    const result = await new Promise((resolve, reject) => {
-      const event = 'autonexus:logon-startup';
-      const finish = ({detail}) => {
-        if (detail.id !== id) return;
-        window.removeEventListener(event, finish);
-        if (detail.error) reject({message: detail.error, status: detail.status, binding: detail.binding});
-        else resolve(detail);
-      };
-      window.addEventListener(event, finish);
-      window.__autonexusLogonStartup(window.__autonexusSessionToken, id, enabled).catch(error => {
-        window.removeEventListener(event, finish);
-        reject(error);
-      });
-    });
+    // 自启只使用本地启动会话，不能回退到普通访问密码。
+    const headers = { Authorization: 'Bearer ' + getSessionToken() };
+    const options = { headers };
+    if (enabled !== null) {
+      options.method = 'POST';
+      headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify({enabled});
+    }
+    const response = await fetch('/api/v1/system/logon-startup', options);
+    const result = await response.json();
+    if (!response.ok) throw result;
     toggle.checked = result.status === 'on';
     toggle.disabled = false;
     hint.textContent = (result.binding ? '当前账号登录任务 · ' + result.binding + '。' : '当前账号未启用适用的登录任务。') + '登录 Windows 后收至托盘，MCP 继承宿主权限。';
   } catch (error) {
+    // 查询失败保持未知状态；修改失败优先采用服务返回的实际注册状态。
     if (enabled !== null) {
       toggle.checked = error.status ? error.status === 'on' : !enabled;
       toggle.disabled = false;
     }
-    const message = typeof error === 'string' ? error : (error.message || '无法更新开机自启状态');
+    const message = typeof error === 'string' ? error : (error.error || error.message || '无法更新开机自启状态');
     hint.textContent = error.binding ? '当前账号登录任务 · ' + error.binding + '。' + message : enabled === null ? message : previousHint + '\n' + message;
   } finally {
     delete row.dataset.pending;

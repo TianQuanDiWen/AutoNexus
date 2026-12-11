@@ -3,37 +3,25 @@
 package desktop
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"log"
-	"net"
-	"net/url"
 	"runtime"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 // App 桌面宿主实例
 type App struct {
-	cfg               Config
-	sessionToken      string
-	w                 webview2.WebView
-	hwnd              uintptr
-	oldWndProc        uintptr
-	hIcon             uintptr
-	ownsIcon          bool
-	trayRegistered    bool
-	taskbarCreated    uint32
-	trayRecoveryReady bool
-	balloonShown      bool
-	mu                sync.Mutex
-	isQuitting        bool
+	cfg            Config
+	hwnd           uintptr
+	hIcon          uintptr
+	ownsIcon       bool
+	trayRegistered bool
+	taskbarCreated uint32
+	openMessage    uint32
 }
 
 var activeApp atomic.Pointer[App]
@@ -41,16 +29,6 @@ var activeApp atomic.Pointer[App]
 var notifyTrayIcon = func(operation uint32, data *NOTIFYICONDATA) (bool, error) {
 	result, _, err := procShellNotifyIconW.Call(uintptr(operation), uintptr(unsafe.Pointer(data)))
 	return result != 0, err
-}
-
-func setWindowLongPtr(hwnd uintptr, nIndex int, newLong uintptr) (uintptr, error) {
-	if procSetWindowLongPtrW.Find() == nil {
-		r, _, err := procSetWindowLongPtrW.Call(hwnd, uintptr(int64(nIndex)), newLong)
-		return r, err
-	}
-	proc := user32.NewProc("SetWindowLongW")
-	r, _, err := proc.Call(hwnd, uintptr(int64(nIndex)), newLong)
-	return r, err
 }
 
 func globalWndProc(hwnd, msg, wp, lp uintptr) uintptr {
@@ -65,58 +43,43 @@ func globalWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 func (a *App) handleWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	switch msg {
 	case WM_CLOSE:
-		if a.isQuitting {
-			break
-		}
-		a.ensureTrayIcon()
-		if !shouldHideOnClose(a.trayRegistered, a.trayRecoveryReady, a.isQuitting) {
-			// A failed tray registration must neither strand the hidden window
-			// nor stop a running queue. Keep the existing window reachable.
-			log.Printf("AutoNexus cannot safely hide to the tray; keeping the window visible")
-			a.ShowAndRestore()
-			return 0
-		}
-		// 拦截点叉事件：隐藏窗口转入后台托盘
-		_, _, _ = procShowWindow.Call(hwnd, SW_HIDE)
-		if !a.balloonShown {
-			a.ShowBalloon(a.cfg.Title, "已最小化至系统托盘，调度任务不受影响。\n单击托盘图标可重新打开。")
-			a.balloonShown = true
-		}
+		// 关闭的是托盘宿主窗口，而非浏览器窗口。
+		procDestroyWindow.Call(hwnd)
 		return 0
-
+	case WM_DESTROY:
+		a.removeTrayIcon()
+		procPostQuitMessage.Call(0)
+		return 0
 	case WM_TRAYICON:
 		switch lp {
-		case WM_LBUTTONDBLCLK, WM_LBUTTONUP:
-			a.ShowAndRestore()
+		case WM_LBUTTONUP:
+			a.openConsole()
 		case WM_RBUTTONUP:
 			a.showContextMenu()
 		}
 		return 0
-
-	case WM_DESTROY:
-		a.removeTrayIcon()
 	default:
-		if a.taskbarCreated != 0 && msg == a.taskbarCreated {
-			// Explorer recreates the notification area after a restart.
+		// 外部实例只能请求打开控制台，不能传入地址或凭据。
+		if msg == a.openMessage && wp == 0 && lp == 0 {
+			a.openConsole()
+			return 0
+		}
+		// Explorer 重启后原托盘图标已失效，重新注册即可。
+		if msg == a.taskbarCreated {
 			a.trayRegistered = false
-			if !a.addTrayIcon() {
-				a.ShowAndRestore()
-			}
+			a.addTrayIcon()
+			return 0
 		}
 	}
-
-	r, _, _ := procCallWindowProcW.Call(a.oldWndProc, hwnd, uintptr(msg), wp, lp)
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wp, lp)
 	return r
 }
 
-func shouldHideOnClose(trayRegistered, trayRecoveryReady, isQuitting bool) bool {
-	return trayRegistered && trayRecoveryReady && !isQuitting
-}
-
-// ShowAndRestore 唤出并置顶主界面窗口
-func (a *App) ShowAndRestore() {
-	_, _, _ = procShowWindow.Call(a.hwnd, SW_RESTORE)
-	_, _, _ = procSetForegroundWindow.Call(a.hwnd)
+func (a *App) openConsole() {
+	if err := OpenBrowser(a.cfg.ConsoleURL()); err != nil {
+		// 不阻塞消息循环，也不退出后台。
+		go ShowStartupError("AutoNexus 控制台打开失败", "后台仍在运行，请使用访问密码打开 "+a.cfg.URL+"。\n"+err.Error())
+	}
 }
 
 func (a *App) addTrayIcon() bool {
@@ -146,8 +109,6 @@ func (a *App) addTrayIcon() bool {
 				a.hIcon = fallback
 				a.ownsIcon = false
 				nid.HIcon = fallback
-				procSendMessageW.Call(a.hwnd, WM_SETICON, ICON_BIG, fallback)
-				procSendMessageW.Call(a.hwnd, WM_SETICON, ICON_SMALL, fallback)
 				procDestroyIcon.Call(oldIcon)
 				result, callErr = notifyTrayIcon(NIM_ADD, &nid)
 			}
@@ -159,25 +120,6 @@ func (a *App) addTrayIcon() bool {
 	}
 	a.trayRegistered = true
 	return true
-}
-
-// ensureTrayIcon checks that Explorer still owns the icon, then re-adds it if needed.
-func (a *App) ensureTrayIcon() bool {
-	if a.trayRegistered {
-		var nid NOTIFYICONDATA
-		nid.CbSize = uint32(unsafe.Sizeof(nid))
-		nid.HWnd = a.hwnd
-		nid.UID = 1
-		nid.UFlags = NIF_ICON | NIF_TIP
-		nid.HIcon = a.hIcon
-		tip, _ := windows.UTF16FromString(a.cfg.Title)
-		copy(nid.SzTip[:], tip)
-		if result, _ := notifyTrayIcon(NIM_MODIFY, &nid); result {
-			return true
-		}
-		a.trayRegistered = false
-	}
-	return a.addTrayIcon()
 }
 
 // ShowBalloon 在任务栏托盘弹出 Windows 系统提示气泡
@@ -248,7 +190,7 @@ func (a *App) showContextMenu() {
 
 	switch cmd {
 	case ID_MENU_SHOW:
-		a.ShowAndRestore()
+		a.openConsole()
 	case ID_MENU_COPY_LAN:
 		if lanURL != "" {
 			_ = SetClipboardText(lanURL)
@@ -260,233 +202,79 @@ func (a *App) showContextMenu() {
 		}
 		a.ShowBalloon("已请求急停日常任务队列", "正在停止当前日常任务并中止队列。")
 	case ID_MENU_QUIT:
-		a.Exit()
+		procPostMessageW.Call(a.hwnd, WM_CLOSE, 0, 0)
 	}
 }
 
-// Exit 彻底退出桌面客户端与托盘
-func (a *App) Exit() {
-	a.mu.Lock()
-	if a.isQuitting {
-		a.mu.Unlock()
-		return
-	}
-	a.isQuitting = true
-	a.mu.Unlock()
-
-	a.removeTrayIcon()
-
-	if a.cfg.OnExit != nil {
-		a.cfg.OnExit()
-	}
-
-	if a.w != nil {
-		a.w.Dispatch(func() {
-			a.w.Terminate()
-		})
-	}
-}
-
-// systemPrefersDark 读取 Windows 个性化设置中的应用主题偏好；读取失败时默认视为深色
-func systemPrefersDark() bool {
-	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
-	if err != nil {
-		return true
-	}
-	defer k.Close()
-	val, _, err := k.GetIntegerValue("AppsUseLightTheme")
-	if err != nil {
-		return true
-	}
-	return val == 0
-}
-
-// applyChrome 将原生标题栏/边框着色融入当前界面主题：深色走应用底色，浅色走系统浅色栏。
-// 标题栏/边框着色为 Windows 11 特性，旧系统静默忽略；深色模式属性覆盖到 Windows 10 1809+ (含 19 号旧属性号)
-func applyChrome(hwnd uintptr, dark bool) {
-	enable := uint32(0)
-	if dark {
-		enable = 1
-	}
-	tryAttr := func(attr uintptr) bool {
-		ret, _, _ := procDwmSetWindowAttribute.Call(hwnd, attr, uintptr(unsafe.Pointer(&enable)), unsafe.Sizeof(enable))
-		return ret == 0
-	}
-	if !tryAttr(DWMWA_USE_IMMERSIVE_DARK_MODE) {
-		tryAttr(DWMWA_USE_IMMERSIVE_DARK_MODE_OLD)
-	}
-	// COLORREF 布局为 0x00BBGGRR
-	caption := uint32(0x00161210) // 深色标题栏=应用底色 #101216
-	border := uint32(0x00382c26)  // 深色边框=面板描边 #262c38
-	if !dark {
-		caption = 0x00f6f4f3 // 浅色标题栏=#f3f4f6
-		border = 0x00dbd5d1  // 浅色边框=#d1d5db
-	}
-	procDwmSetWindowAttribute.Call(hwnd, DWMWA_CAPTION_COLOR, uintptr(unsafe.Pointer(&caption)), unsafe.Sizeof(caption))
-	procDwmSetWindowAttribute.Call(hwnd, DWMWA_BORDER_COLOR, uintptr(unsafe.Pointer(&border)), unsafe.Sizeof(border))
-}
-
-// Run 启动 WebView2 桌面窗口与系统托盘事件循环 (必须在 OS 主线程运行)
-func Run(cfg Config) error {
+// Run 创建隐藏顶层窗口，仅承载原生托盘消息。
+func Run(ctx context.Context, cfg Config) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if cfg.Width == 0 {
-		cfg.Width = 1280
-	}
-	if cfg.Height == 0 {
-		cfg.Height = 820
-	}
-	if cfg.Title == "" {
-		cfg.Title = "AutoNexus 自动化总控平台"
-	}
-
-	dataPath, err := webViewDataPath()
-	if err != nil {
+	instance, _, _ := procGetModuleHandleW.Call(0)
+	class := windows.StringToUTF16Ptr(trayWindowClass)
+	wc := windowClass{Size: uint32(unsafe.Sizeof(windowClass{})), WndProc: windows.NewCallback(globalWndProc), Instance: instance, ClassName: class}
+	if atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
 		return err
 	}
-	w, err := newDesktopWebView(webview2.WebViewOptions{
-		DataPath: dataPath,
-		Debug:    cfg.Debug,
-		WindowOptions: webview2.WindowOptions{
-			Title:  cfg.Title,
-			Width:  cfg.Width,
-			Height: cfg.Height,
-			Center: true,
-		},
-	})
-	if err != nil {
+	defer procUnregisterClassW.Call(uintptr(unsafe.Pointer(class)), instance)
+	// 使用普通隐藏顶层窗口，以接收 Explorer 广播及重复启动通知。
+	hwnd, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(trayWindowClass))), 0, 0, 0, 0, 0, 0, 0, instance, 0)
+	if hwnd == 0 {
 		return err
 	}
-	if w == nil {
-		return errors.New("failed to initialize webview2, please ensure Microsoft Edge WebView2 runtime is installed")
+	defer procDestroyWindow.Call(hwnd)
+	icon, _, _ := procLoadImageW.Call(instance, 1, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)
+	app := &App{cfg: cfg, hwnd: hwnd, hIcon: icon, ownsIcon: icon != 0}
+	if icon == 0 {
+		app.hIcon, _, _ = procLoadIconW.Call(0, IDI_APPLICATION)
 	}
-	defer w.Destroy()
-
-	hwnd := uintptr(w.Window())
-	dark := cfg.Theme == "dark" || (cfg.Theme != "light" && systemPrefersDark())
-	applyChrome(hwnd, dark)
-	// Windows .syso 文件将图标资源 1 嵌入可执行文件。窗口和托盘共用同一个图标句柄。
-	hInstance, _, _ := procGetModuleHandleW.Call(0)
-	hIcon, _, _ := procLoadImageW.Call(hInstance, 1, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)
-	ownsIcon := hIcon != 0
-	if hIcon == 0 {
-		hIcon, _, _ = procLoadIconW.Call(0, uintptr(IDI_APPLICATION))
-	}
-	procSendMessageW.Call(hwnd, WM_SETICON, ICON_BIG, hIcon)
-	procSendMessageW.Call(hwnd, WM_SETICON, ICON_SMALL, hIcon)
-
-	app := &App{
-		cfg:      cfg,
-		w:        w,
-		hwnd:     hwnd,
-		hIcon:    hIcon,
-		ownsIcon: ownsIcon,
-	}
-	if taskbarMsg, err := windows.UTF16PtrFromString("TaskbarCreated"); err == nil {
-		msg, _, callErr := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(taskbarMsg)))
-		app.taskbarCreated = uint32(msg)
+	defer func() {
+		app.removeTrayIcon()
+		if app.ownsIcon {
+			procDestroyIcon.Call(app.hIcon)
+		}
+	}()
+	app.taskbarCreated = registerMessage("TaskbarCreated")
+	app.openMessage = registerMessage(openConsoleMessage)
+	// UIPI 只放行这两条无载荷消息，允许普通权限实例通知高权托盘。
+	for _, msg := range []uint32{app.taskbarCreated, app.openMessage} {
 		if msg == 0 {
-			log.Printf("AutoNexus could not register TaskbarCreated notification: %v", callErr)
-		} else if procChangeWindowMessageFilterEx.Find() == nil {
-			// 提权后也要接收 Explorer 重启通知以恢复托盘图标。只放行这条不带数据的广播。
-			if result, _, filterErr := procChangeWindowMessageFilterEx.Call(hwnd, msg, MSGFLT_ALLOW, 0); result == 0 {
-				log.Printf("AutoNexus could not allow TaskbarCreated notification through UIPI: %v", filterErr)
-			} else {
-				app.trayRecoveryReady = true
-			}
-		} else {
-			log.Printf("AutoNexus TaskbarCreated notification cannot be allowed through UIPI on this Windows version")
+			return errors.New("无法注册托盘消息")
 		}
-	} else {
-		log.Printf("AutoNexus could not encode TaskbarCreated notification name: %v", err)
+		if ok, _, err := procChangeWindowMessageFilterEx.Call(hwnd, uintptr(msg), MSGFLT_ALLOW, 0); ok == 0 {
+			return err
+		}
 	}
-
 	activeApp.Store(app)
-
-	// 子类化窗口过程以拦截 WM_CLOSE 和处理托盘通知 WM_TRAYICON
-	newCallback := windows.NewCallback(globalWndProc)
-	oldProc, _ := setWindowLongPtr(hwnd, GWLP_WNDPROC, newCallback)
-	app.oldWndProc = oldProc
-
-	// 先完成托盘初始状态，再开放业务探活，避免手动恢复后又被隐藏。
-	if app.addTrayIcon() && cfg.StartInTray {
-		_, _, _ = procShowWindow.Call(hwnd, SW_HIDE)
+	defer activeApp.Store(nil)
+	// 服务退出时通过消息通知窗口线程清理托盘并结束消息循环。
+	go func() { <-ctx.Done(); TerminateActiveApp() }()
+	if !app.addTrayIcon() {
+		go ShowStartupError("AutoNexus 托盘", "托盘图标添加失败，后台仍在运行。控制台："+cfg.URL)
 	}
-	if cfg.OnReady != nil {
-		app.sessionToken = cfg.OnReady()
+	if !cfg.StartInTray {
+		app.openConsole()
 	}
-
-	// 网页端把解析后的主题 (含跟随系统的实时变化) 推送到原生侧，标题栏即刻同步
-	_ = w.Bind("__autonexusSetTheme", func(theme string) {
-		if theme == "dark" || theme == "light" {
-			applyChrome(hwnd, theme == "dark")
+	var msg windowMessage
+	for {
+		result, _, err := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		switch int32(result) {
+		case -1:
+			return err
+		case 0:
+			return nil
 		}
-	})
-
-	// 仅向配置的控制台源顶层页面注入进程内随机会话令牌（不落盘；HTTP 走 Authorization 头，WebSocket 握手通过查询参数传递）
-	if script := buildSessionTokenInitScript(cfg.URL, app.sessionToken); script != "" {
-		w.Init(script)
-		app.bindLogonStartup()
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
-	w.Navigate(cfg.URL)
-
-	// 运行 Windows UI 消息循环
-	w.Run()
-
-	// 退出后清理
-	app.removeTrayIcon()
-	if app.ownsIcon && app.hIcon != 0 {
-		procDestroyIcon.Call(app.hIcon)
-	}
-	activeApp.Store(nil)
-
-	return nil
 }
 
-func consoleOrigin(rawURL string) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return ""
-	}
-	port := u.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-	if port != "" {
-		return scheme + "://" + net.JoinHostPort(host, port)
-	}
-	if strings.Contains(host, ":") {
-		return scheme + "://[" + host + "]"
-	}
-	return scheme + "://" + host
-}
-
-func buildSessionTokenInitScript(rawURL, token string) string {
-	origin := consoleOrigin(rawURL)
-	if origin == "" || token == "" {
-		return ""
-	}
-	return fmt.Sprintf(
-		"(function(){if(window===window.top&&window.location&&String(window.location.origin).toLowerCase()===%q){window.__autonexusSessionToken=%q;}})();",
-		origin,
-		token,
-	)
-}
-
-// TerminateActiveApp 如果当前桌面窗口正在运行，外部请求终止
+// TerminateActiveApp 请求托盘线程关闭窗口。
 func TerminateActiveApp() bool {
 	app := activeApp.Load()
 	if app != nil {
-		app.Exit()
+		procPostMessageW.Call(app.hwnd, WM_CLOSE, 0, 0)
 		return true
 	}
 	return false

@@ -778,8 +778,13 @@
       closeFileBrowser();
     }
 
+    // Edge 若复用当前页面并只更新 fragment，也要完成兑换后刷新连接。
+    window.addEventListener('hashchange', async () => {
+      if (await initConsoleSession()) location.reload();
+    });
     // 启动初始化
-    window.addEventListener('DOMContentLoaded', () => {
+    window.addEventListener('DOMContentLoaded', async () => {
+      await initConsoleSession();
       connectWS();
       fetchStatus();
       setInterval(fetchStatus, 1000);

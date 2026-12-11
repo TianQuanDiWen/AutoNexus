@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,95 @@ func authedRequest(method, target string, body io.Reader, token string) *http.Re
 	req := httptest.NewRequest(method, target, body)
 	req.Header.Set("Authorization", "Bearer "+token)
 	return req
+}
+
+func TestLocalConsoleTicket(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+	srv.RequireAuthentication(true)
+	exchange := func(ticket, remote, host, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/v1/auth/exchange", strings.NewReader(fmt.Sprintf(`{"ticket":%q}`, ticket)))
+		req.RemoteAddr, req.Host = remote, host
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	const local, host = "127.0.0.1:1234", "127.0.0.1:18080"
+	const origin = "http://" + host
+	ticket := srv.IssueConsoleTicket()
+	for _, tc := range [][3]string{
+		{"192.168.3.4:1234", host, origin},
+		{local, "example.test", "http://example.test"},
+		{local, host, "http://example.test"},
+		{local, host, ""},
+	} {
+		if rec := exchange(ticket, tc[0], tc[1], tc[2]); rec.Code != 403 {
+			t.Fatalf("external exchange allowed: %d", rec.Code)
+		}
+	}
+	rec := exchange(ticket, local, host, origin)
+	var result map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 || result["session_token"] != srv.SessionToken() || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("valid exchange failed: %d %v", rec.Code, err)
+	}
+	if rec := exchange(ticket, local, host, origin); rec.Code != 401 {
+		t.Fatal("ticket replay succeeded")
+	}
+	ticket = srv.IssueConsoleTicket()
+	srv.ticketUntil = time.Now().Add(-time.Second)
+	if rec := exchange(ticket, local, host, origin); rec.Code != 401 {
+		t.Fatal("expired ticket accepted")
+	}
+}
+
+func TestLogonStartupRequiresLocalSession(t *testing.T) {
+	srv, mgr, _ := setupTestServer(t)
+	if err := mgr.UpdateAuthToken("test-password"); err != nil {
+		t.Fatal(err)
+	}
+	calls, restarted := 0, false
+	srv.SetLogonStartup(func(enabled *bool) (map[string]string, bool) {
+		calls++
+		if enabled == nil {
+			return map[string]string{"status": "on", "binding": "config.json"}, false
+		}
+		return map[string]string{"status": "on", "binding": "config.json"}, *enabled
+	}, func() { restarted = true })
+	check := func(method, remote, origin, bearer, query string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/system/logon-startup"+query, strings.NewReader(`{"enabled":true}`))
+		req.RemoteAddr, req.Host = remote, "127.0.0.1:18080"
+		if origin == "same-origin" {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+		} else {
+			req.Header.Set("Origin", origin)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s: got %d want %d", method, rec.Code, want)
+		}
+	}
+	const local, origin = "127.0.0.1:1234", "http://127.0.0.1:18080"
+	session := srv.SessionToken()
+	check("POST", local, origin, "", "", 403)
+	check("POST", local, origin, "test-password", "", 403)
+	check("POST", local, origin, "mcp-token", "", 403)
+	check("POST", local, origin, "", "?token="+session, 403)
+	check("POST", "192.168.3.4:1234", origin, session, "", 403)
+	check("POST", local, "http://evil.test", session, "", 403)
+	check("GET", local, "", session, "", 403)
+	if calls != 0 {
+		t.Fatal("unauthorized request reached logon operation")
+	}
+	check("GET", local, "same-origin", session, "", 200)
+	check("POST", local, origin, session, "", 200)
+	if calls != 2 || !restarted {
+		t.Fatal("local session operation not completed")
+	}
 }
 
 func TestElevatedHostAuthentication(t *testing.T) {
@@ -161,7 +251,7 @@ func TestServerAccessControl(t *testing.T) {
 		t.Fatalf("Expected 401 for localhost request without credentials after password set, got %d", recLocalhost.Code)
 	}
 
-	// 5a. 回环携带内存会话令牌 (桌面 WebView2 场景) -> 200
+	// 5a. 回环携带内存会话令牌 (本地桌面会话) -> 200
 	recSession := httptest.NewRecorder()
 	reqSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
 	reqSession.RemoteAddr = "127.0.0.1:54321"

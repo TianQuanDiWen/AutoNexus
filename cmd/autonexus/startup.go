@@ -73,18 +73,23 @@ func probeConfiguredStartup(path string, port int) startupState {
 	return probeAutoNexusService(nil, fmt.Sprintf("http://127.0.0.1:%d", port))
 }
 
-// 等待任务计划启动完成，再复用现有窗口恢复入口。
+// 等待任务计划后台就绪，再通知托盘打开控制台，不等待浏览器渲染。
 func restoreScheduledStartup(port int) error {
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
+	ready := false
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
-		if probeAutoNexusService(nil, url) == startupReady {
-			if result, _ := desktop.RestoreExistingWindow(desktopWindowTitle); result == desktop.ExistingWindowRestored {
-				return nil
-			}
+		if !ready {
+			ready = probeAutoNexusService(nil, url) == startupReady
+		}
+		if ready && desktop.NotifyExistingConsole() {
+			return nil
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return startupNotice("已请求 Windows 登录任务启动，但未确认桌面就绪，请检查任务计划或托盘。", false)
+	if ready {
+		return startupNotice("AutoNexus 后台已启动，但无法通知托盘打开控制台。请使用访问密码访问 "+url+"。", false)
+	}
+	return startupNotice("已请求 Windows 登录任务启动，但未确认后台服务就绪，请检查任务计划。", false)
 }
 
 func probeAutoNexusService(client *http.Client, baseURL string) startupState {

@@ -44,8 +44,14 @@ type Server struct {
 	broadcaster  *executor.Broadcaster
 	mcpSvc       *mcpserver.Service
 	mux          *http.ServeMux
-	sessionToken string // 桌面 WebView2 进程内随机会话令牌，不落盘
-	elevated     bool   // 服务启动前设置的实际 Windows 提权状态
+	sessionToken string // 本地控制台进程内会话令牌，不落盘
+	ticketMu     sync.Mutex
+	ticket       string
+	ticketUntil  time.Time
+	logonMu      sync.Mutex
+	logonStartup func(*bool) (map[string]string, bool)
+	onRestart    func()
+	elevated     bool // 服务启动前设置的实际 Windows 提权状态
 	settingsMu   sync.Mutex
 	authMu       sync.Mutex
 	authFails    int // 连续认证失败次数（访问密码可能为弱口令，用于拖慢爆破）
@@ -72,9 +78,108 @@ func (s *Server) SetMCPService(svc *mcpserver.Service) {
 	s.mcpSvc = svc
 }
 
-// SessionToken 返回当前服务实例的内存随机会话令牌（供嵌入式桌面窗口自动认证）。
+// SessionToken 返回当前服务实例的内存随机会话令牌。
 func (s *Server) SessionToken() string {
 	return s.sessionToken
+}
+
+// IssueConsoleTicket 仅供原生托盘调用；票据仅存内存，30 秒过期，新票据覆盖旧票据。
+func (s *Server) IssueConsoleTicket() string {
+	s.ticketMu.Lock()
+	defer s.ticketMu.Unlock()
+	b := make([]byte, 32)
+	rand.Read(b)
+	s.ticket = hex.EncodeToString(b)
+	s.ticketUntil = time.Now().Add(30 * time.Second)
+	return s.ticket
+}
+
+// SetLogonStartup 在服务启动前绑定自启操作与受控重启通知。
+func (s *Server) SetLogonStartup(fn func(*bool) (map[string]string, bool), onRestart func()) {
+	s.logonStartup, s.onRestart = fn, onRestart
+}
+
+// 本地专用接口只接受同源回环浏览器请求。
+func localBrowserRequest(r *http.Request) bool {
+	if !isLoopbackRequest(r) {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	// 同源 GET 通常没有 Origin，使用浏览器的 Fetch Metadata 判断来源。
+	if origin == "" && r.Method == http.MethodGet {
+		return r.Header.Get("Sec-Fetch-Site") == "same-origin"
+	}
+	return strings.EqualFold(origin, "http://"+r.Host)
+}
+
+// 自启仅接受本地启动会话的 Bearer，不接受密码、MCP 令牌或查询参数。
+func (s *Server) localSessionRequest(r *http.Request) bool {
+	return isLoopbackRequest(r) && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.sessionToken)) == 1
+}
+
+func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !localBrowserRequest(r) {
+		s.writeError(w, http.StatusForbidden, "仅限同源本机控制台兑换")
+		return
+	}
+	var req struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "无效的登录票据")
+		return
+	}
+	// 校验、过期清理与消费必须在同一把锁内，避免并发重复兑换。
+	s.ticketMu.Lock()
+	if !time.Now().Before(s.ticketUntil) {
+		s.ticket = ""
+	}
+	valid := s.ticket != "" && subtle.ConstantTimeCompare([]byte(s.ticket), []byte(req.Ticket)) == 1
+	if valid {
+		s.ticket = ""
+	}
+	s.ticketMu.Unlock()
+	if !valid {
+		s.writeError(w, http.StatusUnauthorized, "登录票据已过期或使用，请从托盘重新打开")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]string{"session_token": s.sessionToken})
+}
+
+func (s *Server) handleLogonStartup(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !localBrowserRequest(r) || !s.localSessionRequest(r) || s.logonStartup == nil {
+		s.writeError(w, http.StatusForbidden, "登录自启仅限本机启动的控制台")
+		return
+	}
+	// 自启操作可能等待用户确认或 UAC，同一时间只允许一次操作。
+	if !s.logonMu.TryLock() {
+		s.writeError(w, http.StatusConflict, "正在处理登录自启，请稍后再试")
+		return
+	}
+	defer s.logonMu.Unlock()
+	var enabled *bool
+	if r.Method == http.MethodPost {
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.Enabled == nil {
+			s.writeError(w, http.StatusBadRequest, "缺少自启开关")
+			return
+		}
+		enabled = req.Enabled
+	}
+	result, restart := s.logonStartup(enabled)
+	status := http.StatusOK
+	if result["error"] != "" {
+		status = http.StatusBadRequest
+	}
+	s.writeJSON(w, status, result)
+	if restart && s.onRestart != nil {
+		// Shutdown 会等待本请求真正返回，再释放单实例运行权。
+		s.onRestart()
+	}
 }
 
 // RequireAuthentication 在服务启动前设置高权限宿主的鉴权要求。
@@ -107,6 +212,11 @@ func (s *Server) withAuthToken(next http.Handler) http.Handler {
 		}
 		if !sameOriginRequest(r) {
 			s.writeError(w, http.StatusForbidden, "跨站请求被拒绝")
+			return
+		}
+		// 仅这两个专用接口有独立、更严格的鉴权。
+		if r.URL.Path == "/api/v1/auth/exchange" || r.URL.Path == "/api/v1/system/logon-startup" {
+			next.ServeHTTP(w, r)
 			return
 		}
 		isLoopback := isLoopbackRequest(r)
@@ -214,6 +324,9 @@ func requestToken(r *http.Request) string {
 }
 
 func (s *Server) setupRoutes() {
+	s.mux.HandleFunc("POST /api/v1/auth/exchange", s.handleAuthExchange)
+	s.mux.HandleFunc("GET /api/v1/system/logon-startup", s.handleLogonStartup)
+	s.mux.HandleFunc("POST /api/v1/system/logon-startup", s.handleLogonStartup)
 	// REST API
 	s.mux.HandleFunc("GET /api/v1/status", s.handleGetStatus)
 	s.mux.HandleFunc("POST /api/v1/queue/start", s.handleStartQueue)
@@ -286,7 +399,8 @@ func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, struct {
 		engine.StatusSnapshot
 		AuthRequired bool `json:"auth_required"`
-	}{status, s.elevated})
+		LocalSession bool `json:"local_session"`
+	}{status, s.elevated, s.localSessionRequest(r)})
 }
 
 func (s *Server) handleStartQueue(w http.ResponseWriter, r *http.Request) {

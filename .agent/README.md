@@ -9,7 +9,7 @@
 
 ## 一、 项目概述
 
-- **产品定位**：面向 Windows 的后台自动化任务批量调度服务，包含 WebView2 桌面宿主；实际资源占用取决于界面、任务和运行环境。
+- **产品定位**：面向 Windows 的后台自动化任务批量调度服务，包含原生托盘与按需 Edge App 控制台；实际资源占用取决于界面、任务和运行环境。
 - **调度目标**：深度适配并串行调度基于 **Go + MaaFramework**（如 `MaDOAXVV`）以及第三方 Python/CLI 自动化工具。
 - **交付形态**：**静态单可执行文件交付（约 10MB）**，零外部运行环境依赖（无需 Node.js、Nginx、Python 等环境），前端现代深色响应式控制台通过 Go 原生 `//go:embed` 直接打包进单二进制中。
 - **操作方式**：提供局域网 Web 控制台，手机、平板或局域网 PC 浏览器打开即可监看实时终端日志、拖拽调整队列、一键启动/急停、新增黑盒任务、直接浏览宿主机磁盘选取可执行程序。
@@ -154,7 +154,7 @@ type TaskConfig struct {
 - 任务 PUT 使用整体更新语义，`working_dir: ""` 表示明确清空；MAA PI 与 MFAA 输入项优先更新既有 `values[inputKey]`，若只有 `value` 则更新该字段，并保留对象中的其他配置字段。
 - 未保存修改和删除任务使用页面内异步确认面板，避免浏览器原生阻塞对话框。前端错误反馈、取消/确认和保存关闭回归可通过 `node --test internal/server/web/workspace.test.cjs` 运行；资源打包由 `TestEmbeddedWorkspaceAssets` 验证。
 - 通用设置接口须在全部参数校验通过后调用 `Manager.UpdateSettings`，同一锁内更新局域网开关与主题并一次落盘，写入失败恢复内存值，禁止先保存局域网开关再校验主题。文件浏览器列表的文字、背景、边框和悬停色均使用主题变量，避免浅色模式下继承深色文字却保留固定深色背景。
-- 访问密码（`auth_token`）使用标准库 `crypto/pbkdf2`（`pbkdf2-sha256` + 随机盐）哈希存储，读取旧版明文配置时自动迁移。设密码后所有请求（含 `127.0.0.1`/`localhost` 回环）均须携带有效凭据，桌面 WebView2 通过向控制台源顶层页面注入进程内存随机会话令牌（`window.__autonexusSessionToken`）自动认证；局域网来源不得使用内存会话令牌，双开身份探测接受 `401` + `WWW-Authenticate: Bearer realm="autonexus"`。
+- 访问密码（`auth_token`）使用标准库 `crypto/pbkdf2`（`pbkdf2-sha256` + 随机盐）哈希存储，读取旧版明文配置时自动迁移。设密码后所有请求（含 `127.0.0.1`/`localhost` 回环）均须携带有效凭据，本地原生入口通过一次性 30 秒票据同源回环兑换进程内随机会话令牌，浏览器存 sessionStorage；局域网来源不得使用内存会话令牌，双开身份探测接受 `401` + `WWW-Authenticate: Bearer realm="autonexus"`。
 - 每日自动调度到点若引擎正忙，按固定间隔持续重试（默认每 30 秒，最长 6 小时），直至引擎空闲补拉队列或超时放弃，避免整天日常任务被静默跳过。
 - 标准 MCP Server（`internal/mcpserver`，基于官方 `github.com/modelcontextprotocol/go-sdk/mcp`）复用主 HTTP 端口挂载 `/mcp`（无状态 Streamable HTTP + JSON 响应），访问范围可配置为仅本机、局域网（默认）或远程。远程模式校验 MCP Bearer 令牌及请求携带的 Origin。外网传输由 HTTPS 反代或加密网络保护。MCP 令牌以 SHA-256 哈希落盘，控制台 `/api/v1/mcp/*` 使用控制台凭据。支持 `L0`–`L3` 持久化权限分级、基于 `os.Root` 与实际目标最长前缀的目录策略，以及 JSONL 审计日志（`logs/mcp-audit.jsonl`，10 MiB 轮转）。`L2` 触发及有限调参限于明确授权的已有任务。`L3` 才能修改任务参数、工作目录和程序，或通过 `exec_run` 以宿主权限执行命令。
 - MAA/MXU 预设 ID 可能在重新编译或重建后变化。调度启动时优先使用仍有效的原 ID；失效后按原保存名称唯一匹配；仍无唯一名称匹配且仅有一个现存预设时可自动迁移；存在多个候选且无法唯一判定时停止并报错。迁移只原子更新 AutoNexus 任务的 MAA 绑定 ID/name 字段，并写日志。`maa.EnsureActiveProfile` 保持严格 ID 校验语义，恢复由新的解析入口承担。

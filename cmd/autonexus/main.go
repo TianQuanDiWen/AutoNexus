@@ -32,6 +32,9 @@ func main() {
 }
 
 func run() error {
+	if err := desktop.SecureDLLSearch(); err != nil {
+		return fmt.Errorf("设置安全 DLL 搜索路径失败: %w", err)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -39,8 +42,7 @@ func run() error {
 	cfgPath := flag.String("config", filepath.Join(filepath.Dir(exe), "config.json"), "配置文件存储路径")
 	portFlag := flag.Int("port", 0, "自定义服务端口 (默认使用配置文件设置)")
 	noElevate := flag.Bool("no-elevate", false, "禁止自动尝试请求 Windows 管理员特权")
-	noUI := flag.Bool("no-ui", false, "无头后台运行模式 (不创建桌面独立窗口与托盘)")
-	debugUI := flag.Bool("debug-ui", false, "启用桌面端 WebView2 开发者工具与右键菜单")
+	noUI := flag.Bool("no-ui", false, "无头后台运行模式 (不创建浏览器与托盘)")
 	startInTray := flag.Bool("start-in-tray", false, "启动后收至系统托盘")
 	logonAction := flag.String("logon-action", "", "内部登录任务操作")
 	logonUser := flag.String("logon-user", "", "内部登录任务账号")
@@ -58,7 +60,7 @@ func run() error {
 
 	// 手动重复打开先恢复窗口，不能先请求提权。
 	if !*noUI && !*startInTray {
-		if result, _ := desktop.RestoreExistingWindow(desktopWindowTitle); result == desktop.ExistingWindowRestored {
+		if desktop.NotifyExistingConsole() {
 			return nil
 		}
 	}
@@ -67,12 +69,12 @@ func run() error {
 		if *startInTray && !*noUI {
 			return nil
 		}
-		return startupNotice("AutoNexus 已在运行或正在启动。", *noUI)
+		return startupNotice("AutoNexus 已在运行或正在启动。若没有托盘，请通过实际配置端口及访问密码打开控制台。", *noUI)
 	}
 	releaseInstance, err := acquireInstance(*startInTray && admin)
 	if err != nil {
 		if !*noUI && !*startInTray {
-			if result, _ := desktop.RestoreExistingWindow(desktopWindowTitle); result == desktop.ExistingWindowRestored {
+			if desktop.NotifyExistingConsole() {
 				return nil
 			}
 		}
@@ -172,25 +174,10 @@ func run() error {
 			if *startInTray && !*noUI {
 				return nil
 			}
-			result := desktop.ExistingWindowNotFound
-			var restoreErr error
-			if !*noUI {
-				result, restoreErr = desktop.RestoreExistingWindow(desktopWindowTitle)
-				if restoreErr == nil && result == desktop.ExistingWindowRestored {
-					return nil
-				}
+			if !*noUI && desktop.NotifyExistingConsole() {
+				return nil
 			}
-			message := fmt.Sprintf("AutoNexus 已在运行，地址：%s。", localURL)
-			switch {
-			case *noUI:
-				message += "当前为无界面模式，未尝试操作现有窗口。"
-			case restoreErr != nil:
-				message += "唤起现有窗口时出错；请在浏览器中打开该地址。"
-			case result == desktop.ExistingWindowAmbiguous:
-				message += "检测到多个同名窗口，为避免选错窗口，请在浏览器中打开该地址。"
-			default:
-				message += "没有找到唯一匹配的桌面窗口，请在浏览器中打开该地址。"
-			}
+			message := fmt.Sprintf("AutoNexus 已在运行，控制台：%s。请使用访问密码访问（普通权限未设密码时可直接访问）。", localURL)
 			return startupNotice(message, *noUI)
 		}
 		message := fmt.Sprintf("AutoNexus 无法监听 %s。请检查端口是否被占用，以及主机地址是否有效。\n\n详细信息：%v", listenAddr, err)
@@ -216,45 +203,19 @@ func run() error {
 		close(serveErrors)
 	}()
 
-	var eng *engine.Engine
-	var srv *server.Server
-	startRuntime := func() string {
-		broadcaster := executor.NewBroadcaster(1000)
-		logDir := filepath.Join(filepath.Dir(cfgMgr.FilePath()), "logs")
-		broadcaster.SetLogDir(logDir)
-		runner := executor.NewRunner(broadcaster)
-		eng = engine.NewEngine(cfgMgr, runner, broadcaster)
-		srv = server.NewServer(cfgMgr, eng, broadcaster)
-		srv.RequireAuthentication(runtime.GOOS == "windows" && admin)
-		srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger(filepath.Join(logDir, "mcp-audit.jsonl"))))
-		startup.setReady(srv.Handler())
-		printBanner(port, &cfg)
-		return srv.SessionToken()
-	}
-
+	// 先初始化后台业务，控制台是否打开不再决定服务是否就绪。
 	var restartPort int
-	var runErr error
-	if *noUI {
-		// 纯后台模式：阻塞等待系统信号
-		startRuntime()
-		select {
-		case <-ctx.Done():
-		case err, ok := <-serveErrors:
-			if ok {
-				runErr = fmt.Errorf("HTTP 服务异常退出: %w", err)
-			}
-		}
-	} else {
-		// 桌面 UI 模式：由主线程承载 WebView2 窗口与托盘消息循环
-		serverFailure := make(chan error, 1)
-		dCfg := desktop.Config{
-			Title:        "AutoNexus 自动化总控平台",
-			URL:          fmt.Sprintf("http://127.0.0.1:%d", port),
-			Theme:        cfg.Theme,
-			StartInTray:  *startInTray,
-			ConfigPath:   *cfgPath,
-			PortOverride: *portFlag,
-			OnRestart: func(register func() error) error {
+	broadcaster := executor.NewBroadcaster(1000)
+	logDir := filepath.Join(filepath.Dir(cfgMgr.FilePath()), "logs")
+	broadcaster.SetLogDir(logDir)
+	eng := engine.NewEngine(cfgMgr, executor.NewRunner(broadcaster), broadcaster)
+	srv := server.NewServer(cfgMgr, eng, broadcaster)
+	srv.RequireAuthentication(runtime.GOOS == "windows" && admin)
+	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger(filepath.Join(logDir, "mcp-audit.jsonl"))))
+	if !*noUI {
+		srv.SetLogonStartup(func(enabled *bool) (map[string]string, bool) {
+			return desktop.UpdateLogon(*cfgPath, *portFlag, enabled, func(register func() error) error {
+				// 仅在引擎空闲时注册并请求启动新实例，失败则保留旧实例。
 				return eng.PrepareRestart(func() error {
 					if err := register(); err != nil {
 						return err
@@ -269,26 +230,30 @@ func run() error {
 					restartPort = port
 					return nil
 				})
-			},
-			OnReady: func() string {
-				token := startRuntime()
-				go func() {
-					<-ctx.Done()
-					desktop.TerminateActiveApp()
-				}()
-				go func() {
-					err, ok := <-serveErrors
-					if !ok {
-						return
-					}
-					log.Printf("HTTP 服务异常退出: %v", err)
-					serverFailure <- err
-					desktop.ShowStartupError("AutoNexus 服务错误", fmt.Sprintf("HTTP 服务异常退出：%v", err))
-					stop()
-				}()
-				return token
-			},
-			// 托盘每次弹出菜单时实时读取配置：运行时切换局域网开关即刻反映到地址入口显隐
+			})
+		}, stop)
+	}
+	startup.setReady(srv.Handler())
+	printBanner(port, &cfg)
+	serverFailure := make(chan error, 1)
+	go func() {
+		select {
+		case err, ok := <-serveErrors:
+			if ok {
+				serverFailure <- err
+				stop()
+			}
+		case <-ctx.Done():
+		}
+	}()
+
+	if !*noUI {
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+		dCfg := desktop.Config{
+			Title:       desktopWindowTitle,
+			URL:         baseURL,
+			StartInTray: *startInTray,
+			ConsoleURL:  func() string { return baseURL + "/#ticket=" + srv.IssueConsoleTicket() },
 			OnLANURL: func() string {
 				c := cfgMgr.Get()
 				if !c.LANEnabled || (runtime.GOOS == "windows" && admin && c.AuthToken == "") {
@@ -296,30 +261,25 @@ func run() error {
 				}
 				return getPrimaryLANURL(port)
 			},
-			Width:  1300,
-			Height: 840,
-			Debug:  *debugUI,
-			OnStopQueue: func() {
-				_ = eng.StopQueue()
-			},
+			OnStopQueue: func() { _ = eng.StopQueue() },
 		}
-
-		if err := desktop.Run(dCfg); err != nil {
-			message := fmt.Sprintf("启动桌面原生窗口失败：%v", err)
-			desktop.ShowStartupError("AutoNexus 启动失败", message)
-			runErr = errors.New(message)
+		if err := desktop.Run(ctx, dCfg); err != nil {
+			// 托盘失败不停止已就绪的调度和 MCP。
+			go desktop.ShowStartupError("AutoNexus 托盘启动失败", fmt.Sprintf("后台仍在运行，请通过 %s 使用访问密码访问控制台。\n%v", baseURL, err))
+			<-ctx.Done()
 		} else {
-			select {
-			case err := <-serverFailure:
-				runErr = fmt.Errorf("HTTP 服务异常退出: %w", err)
-			default:
-			}
+			stop()
 		}
+	} else {
+		<-ctx.Done()
+	}
+	var runErr error
+	select {
+	case err := <-serverFailure:
+		runErr = fmt.Errorf("HTTP 服务异常退出: %w", err)
+	default:
 	}
 
-	if eng == nil {
-		return runErr
-	}
 	fmt.Println("\n正在关闭 AutoNexus 服务...")
 	eng.Close()
 
@@ -336,6 +296,7 @@ func run() error {
 	}
 	fmt.Println("AutoNexus 服务已安全退出。")
 	if restartPort > 0 {
+		// 引擎与 HTTP 请求排空后才释放单实例锁，允许新实例接管。
 		releaseInstance()
 		releaseInstance = nil
 		return restoreScheduledStartup(restartPort)
@@ -403,6 +364,6 @@ func printBanner(port int, cfg *config.Config) {
 	} else {
 		fmt.Println(" 运行权限:    [普通权限] (部分任务可能受权限限制)")
 	}
-	fmt.Println(" 控制: 支持桌面独立窗口与右下角托盘常驻，按 Ctrl+C 安全退出")
+	fmt.Println(" 控制: 支持 Edge App 与右下角托盘常驻，按 Ctrl+C 安全退出")
 	fmt.Println("==================================================")
 }

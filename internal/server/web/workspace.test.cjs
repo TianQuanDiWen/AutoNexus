@@ -40,23 +40,18 @@ test('non-JSON API failures show the HTTP status', async () => {
 });
 
 test('autostart settings use the desktop session and keep the last state on failure', async () => {
-  let onResult;
   let task = {status: 'off'};
-  const { context, elements } = workspace(undefined, {
-    crypto: require('node:crypto'),
-    window: {
-      addEventListener(event, fn) { if (event === 'autonexus:logon-startup') onResult = fn; },
-      removeEventListener() { onResult = undefined; },
-      __autonexusLogonStartup: async (token, id, enabled) => {
-        assert.equal(token, 'desktop-session');
-        onResult({detail: enabled ? {id, error: 'access denied'} : {id, ...task}});
-      },
-    },
-  });
+  const session = new Map();
+  const { context, elements } = workspace(async (url, options) => {
+    if (url !== '/api/v1/system/logon-startup') return {ok: true, json: async () => ({})};
+    assert.equal(options.headers.Authorization, 'Bearer desktop-session');
+    const result = options.method === 'POST' ? {error: 'access denied'} : task;
+    return {ok: !result.error, json: async () => result};
+  }, {sessionStorage: {getItem: k => session.get(k) || '', removeItem: k => session.delete(k)}});
   await context.openSettingsModal();
   assert.equal(elements.has('logonStartupSetting'), false);
 
-  context.window.__autonexusSessionToken = 'desktop-session';
+  session.set('autonexus_local_session', 'desktop-session');
   await context.openSettingsModal();
   assert.equal(elements.get('logonStartupSetting').hidden, false);
   const toggle = elements.get('chkLogonStartup');
@@ -122,7 +117,7 @@ test('connection indicator distinguishes status failure from log reconnection', 
   vm.runInContext('logConnected=true; updateConnectionIndicator();', context);
   assert.equal(elements.get('wsText').textContent, '已连接');
   assert.equal(elements.get('btnRefreshLogs').hidden, true);
-  vm.runInContext("window.__autonexusSessionToken='desktop'; latestStatus.auth_required=false; updateConnectionIndicator();", context);
+  vm.runInContext("isDesktopSession=()=>true; latestStatus.auth_required=false; updateConnectionIndicator();", context);
   assert.match(elements.get('wsText').textContent, /普通权限，部分任务可能受限/);
   vm.runInContext("latestStatus.auth_required=true; updateConnectionIndicator();", context);
   assert.equal(elements.get('wsText').textContent, '已连接');
@@ -549,14 +544,26 @@ test('live logs retain existing DOM rows when appending and evicting', () => {
  assert.equal(body.childNodes.length,2);
 });
 
-test('getAuthToken prefers in-memory desktop session token over localStorage', () => {
+test('local ticket is cleared before exchange and sessionStorage takes priority over password', async () => {
   const store = new Map([['autonexus_token', 'stored-pass']]);
-  const { context } = workspace(undefined, {
-    window: { __autonexusSessionToken: 'mem-session-token', addEventListener() {} },
-    localStorage: { getItem: k => store.get(k) || null, setItem(k, v) { store.set(k, v); } },
+  const session = new Map();
+  const location = {hash: '#ticket=one-time', pathname: '/', search: ''};
+  const storage = {getItem: k => session.get(k) || '', setItem: (k,v) => session.set(k,v), removeItem: k => session.delete(k)};
+  const { context } = workspace(async (url, options) => {
+    assert.equal(location.hash, '');
+    assert.equal(url, '/api/v1/auth/exchange');
+    assert.deepEqual(JSON.parse(options.body), {ticket:'one-time'});
+    return {ok:true, json:async () => ({session_token:'mem-session-token'})};
+  }, {
+    URLSearchParams, location,
+    history: {replaceState() { location.hash = ''; }},
+    sessionStorage: storage,
+    localStorage: {getItem: k => store.get(k) || null, setItem(k,v) { store.set(k,v); }},
   });
+  await context.initConsoleSession();
   assert.equal(context.getAuthToken(), 'mem-session-token');
-  context.window.__autonexusSessionToken = '';
+  assert.equal(store.get('autonexus_token'), 'stored-pass');
+  context.clearDesktopSession();
   assert.equal(context.getAuthToken(), 'stored-pass');
 });
 
@@ -570,7 +577,7 @@ test('updateAuthToken skips localStorage plaintext cache in desktop session and 
   const { context } = workspace(
     async () => ({ ok: true, status: 200, async json() { return { state: 'IDLE' }; } }),
     {
-      window: { __autonexusSessionToken: 'mem-session-token', addEventListener() {} },
+      sessionStorage: { getItem: () => 'mem-session-token', removeItem() {} },
       localStorage: storage,
     }
   );
@@ -579,7 +586,7 @@ test('updateAuthToken skips localStorage plaintext cache in desktop session and 
   assert.equal(store.has('autonexus_token'), false, 'desktop session must not cache plaintext password');
 
   context.document.getElementById('inpAuthToken').value = 'browser-pass-2';
-  context.window.__autonexusSessionToken = '';
+  context.sessionStorage.getItem = () => '';
   await context.updateAuthToken();
   assert.equal(store.get('autonexus_token'), 'browser-pass-2', 'browser session keeps localStorage cache');
 });

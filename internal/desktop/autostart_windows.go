@@ -3,7 +3,6 @@ package desktop
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -22,80 +21,56 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func (a *App) bindLogonStartup() {
-	origin := consoleOrigin(a.cfg.URL)
-	inFlight := false // WebView 绑定和 Dispatch 回调都在窗口线程执行。
-	_ = a.w.Bind("__autonexusLogonStartup", func(token, requestID string, enabled *bool) error {
-		if a.sessionToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(a.sessionToken)) != 1 {
-			return errors.New("开机自启仅能从本机桌面设置修改")
+// UpdateLogon 复用原地注册和受控重启，HTTP 层负责认证及串行化。
+func UpdateLogon(configPath string, portOverride int, enabled *bool, prepareRestart func(func() error) error) (map[string]string, bool) {
+	var status string
+	var binding logonBinding
+	var err error
+	restart := false
+	if enabled != nil && *enabled {
+		// 确认发生在 HTTP 请求线程，不阻塞托盘消息循环。
+		if !confirmLogonRisk(configPath) {
+			return map[string]string{"error": "已取消登录自启"}, false
 		}
-		if inFlight {
-			return errors.New("正在处理开机自启，请稍后再试")
+		register := func() error {
+			if err := updateLogonTask("enable", configPath, portOverride); err != nil {
+				return err
+			}
+			status = "on"
+			binding = logonBinding{Config: configPath, Port: portOverride}
+			return nil
 		}
-		inFlight = true
-		if enabled != nil && *enabled && !a.confirmLogonRisk() {
-			inFlight = false
-			return errors.New("已取消登录自启")
+		if windows.GetCurrentProcessToken().IsElevated() {
+			err = register()
+		} else {
+			err = prepareRestart(register)
+			restart = err == nil
 		}
-		go func() {
-			var status string
-			var binding logonBinding
-			var err error
-			restart := false
-			if enabled != nil && *enabled {
-				register := func() error {
-					if err := updateLogonTask("enable", a.cfg.ConfigPath, a.cfg.PortOverride); err != nil {
-						return err
-					}
-					status = "on"
-					binding = logonBinding{Config: a.cfg.ConfigPath, Port: a.cfg.PortOverride}
-					return nil
-				}
-				if windows.GetCurrentProcessToken().IsElevated() {
-					err = register()
-				} else {
-					err = a.cfg.OnRestart(register)
-					restart = err == nil
-				}
-			} else {
-				status, binding, err = updateLogonStartup(enabled)
-			}
-			result := map[string]string{"id": requestID, "status": status}
-			if status == "on" {
-				result["binding"] = binding.description()
-			}
-			if err != nil {
-				result["error"] = err.Error()
-			}
-			payload, _ := json.Marshal(result)
-			a.w.Dispatch(func() {
-				inFlight = false
-				if activeApp.Load() == a {
-					a.w.Eval(fmt.Sprintf(
-						"if(window===window.top&&location.origin===%q){window.dispatchEvent(new CustomEvent('autonexus:logon-startup',{detail:%s}));}",
-						origin, payload))
-					if restart {
-						a.Exit()
-					}
-				}
-			})
-		}()
-		return nil
-	})
+	} else {
+		status, binding, err = updateLogonStartup(enabled)
+	}
+	result := map[string]string{"status": status}
+	if status == "on" {
+		result["binding"] = binding.description()
+	}
+	if err != nil {
+		result["error"] = err.Error()
+	}
+	return result, restart
 }
 
 // 开启自启只检查风险，不修改文件或目录权限。
-func (a *App) confirmLogonRisk() bool {
+func confirmLogonRisk(configPath string) bool {
 	exe, err := os.Executable()
 	if err == nil {
-		err = logonPathRisk(exe, a.cfg.ConfigPath)
+		err = logonPathRisk(exe, configPath)
 	}
 	if err == nil {
 		return true
 	}
 	title := windows.StringToUTF16Ptr("管理员登录自启风险")
 	message := windows.StringToUTF16Ptr("当前 EXE、配置或父目录可能被普通权限修改，或无法确认其权限。开启后，修改这些文件或外部任务依赖可能导致登录时以管理员权限执行非预期内容。AutoNexus 不修改 ACL、不迁移文件，也不提供本地提权隔离。\n\n" + err.Error() + "\n\n确认信任这些文件并继续？")
-	result, _, _ := procMessageBoxW.Call(a.hwnd, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), 0x4|0x30|0x100)
+	result, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), 0x4|0x30|0x100|mbSetForeground)
 	return result == 6
 }
 
