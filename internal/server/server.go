@@ -1,10 +1,7 @@
 package server
 
 import (
-	"crypto/rand"
-	"crypto/subtle"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,10 +41,7 @@ type Server struct {
 	broadcaster  *executor.Broadcaster
 	mcpSvc       *mcpserver.Service
 	mux          *http.ServeMux
-	sessionToken string // 本地控制台进程内会话令牌，不落盘
-	ticketMu     sync.Mutex
-	ticket       string
-	ticketUntil  time.Time
+	consoleTitle string
 	logonMu      sync.Mutex
 	logonStartup func(*bool) (map[string]string, bool)
 	onRestart    func()
@@ -58,15 +52,13 @@ type Server struct {
 }
 
 // NewServer 创建 Web 服务实例并挂载路由
-func NewServer(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcaster) *Server {
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
+func NewServer(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcaster, port int) *Server {
 	s := &Server{
 		configMgr:    cfgMgr,
 		engine:       eng,
 		broadcaster:  b,
 		mux:          http.NewServeMux(),
-		sessionToken: hex.EncodeToString(tokenBytes),
+		consoleTitle: config.ConsoleTitle(port),
 	}
 
 	s.setupRoutes()
@@ -76,22 +68,6 @@ func NewServer(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcast
 // SetMCPService 绑定标准 MCP 服务端，用于挂载 /mcp 入口及控制台 MCP 配置/审计接口。
 func (s *Server) SetMCPService(svc *mcpserver.Service) {
 	s.mcpSvc = svc
-}
-
-// SessionToken 返回当前服务实例的内存随机会话令牌。
-func (s *Server) SessionToken() string {
-	return s.sessionToken
-}
-
-// IssueConsoleTicket 仅供原生托盘调用；票据仅存内存，30 秒过期，新票据覆盖旧票据。
-func (s *Server) IssueConsoleTicket() string {
-	s.ticketMu.Lock()
-	defer s.ticketMu.Unlock()
-	b := make([]byte, 32)
-	rand.Read(b)
-	s.ticket = hex.EncodeToString(b)
-	s.ticketUntil = time.Now().Add(30 * time.Second)
-	return s.ticket
 }
 
 // SetLogonStartup 在服务启动前绑定自启操作与受控重启通知。
@@ -112,44 +88,9 @@ func localBrowserRequest(r *http.Request) bool {
 	return strings.EqualFold(origin, "http://"+r.Host)
 }
 
-// 自启仅接受本地启动会话的 Bearer，不接受密码、MCP 令牌或查询参数。
-func (s *Server) localSessionRequest(r *http.Request) bool {
-	return isLoopbackRequest(r) && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.sessionToken)) == 1
-}
-
-func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !localBrowserRequest(r) {
-		s.writeError(w, http.StatusForbidden, "仅限同源本机控制台兑换")
-		return
-	}
-	var req struct {
-		Ticket string `json:"ticket"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "无效的登录票据")
-		return
-	}
-	// 校验、过期清理与消费必须在同一把锁内，避免并发重复兑换。
-	s.ticketMu.Lock()
-	if !time.Now().Before(s.ticketUntil) {
-		s.ticket = ""
-	}
-	valid := s.ticket != "" && subtle.ConstantTimeCompare([]byte(s.ticket), []byte(req.Ticket)) == 1
-	if valid {
-		s.ticket = ""
-	}
-	s.ticketMu.Unlock()
-	if !valid {
-		s.writeError(w, http.StatusUnauthorized, "登录票据已过期或使用，请从托盘重新打开")
-		return
-	}
-	s.writeJSON(w, http.StatusOK, map[string]string{"session_token": s.sessionToken})
-}
-
 func (s *Server) handleLogonStartup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !localBrowserRequest(r) || !s.localSessionRequest(r) || s.logonStartup == nil {
+	if !localBrowserRequest(r) || s.logonStartup == nil {
 		s.writeError(w, http.StatusForbidden, "登录自启仅限本机启动的控制台")
 		return
 	}
@@ -182,8 +123,8 @@ func (s *Server) handleLogonStartup(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// RequireAuthentication 在服务启动前设置高权限宿主的鉴权要求。
-func (s *Server) RequireAuthentication(elevated bool) { s.elevated = elevated }
+// SetElevated 在服务启动前设置宿主的实际提权状态。
+func (s *Server) SetElevated(elevated bool) { s.elevated = elevated }
 
 // Handler 返回 HTTP 处理器（外层包裹局域网访问令牌校验）
 func (s *Server) Handler() http.Handler {
@@ -195,15 +136,7 @@ func isPublicPath(p string) bool {
 	return p == "/" || strings.HasPrefix(p, "/assets/")
 }
 
-// withAuthToken 访问控制中间件，判定顺序：
-//  0. 状态变更请求先过同源校验 (在回环鉴权之前) —— 本机浏览器里的恶意网页向 127.0.0.1
-//     发 no-cors POST 恰好满足「回环来源+回环 Host」，若不过此关可跨站改配置；
-//  1. 局域网开关关闭时拒绝非本机回环请求；
-//  2. 静态页面壳不含敏感数据，直接放行以承载登录框；
-//  3. 仅普通权限宿主未设密码时开放；高权限宿主始终验证凭据；
-//  4. 已设密码时，所有请求 (含本机回环) 均须校验凭据：
-//     - 回环请求可接受内存随机会话令牌 (供本机桌面会话使用，不作为同一用户进程间的安全隔离)；
-//     - 或校验 PBKDF2 访问密码 (Bearer 头 / token 查询参数)。
+// withAuthToken 先校验同源，再区分本机回环和局域网访问；/mcp 独立处理。
 func (s *Server) withAuthToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/mcp" {
@@ -214,22 +147,21 @@ func (s *Server) withAuthToken(next http.Handler) http.Handler {
 			s.writeError(w, http.StatusForbidden, "跨站请求被拒绝")
 			return
 		}
-		// 仅这两个专用接口有独立、更严格的鉴权。
-		if r.URL.Path == "/api/v1/auth/exchange" || r.URL.Path == "/api/v1/system/logon-startup" {
+		// 本机回环信任所有本机进程，不区分账号；MCP 协议入口仍独立鉴权。
+		if isLoopbackRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		isLoopback := isLoopbackRequest(r)
-		if !isLoopback && strings.HasPrefix(r.URL.Path, "/api/v1/mcp/") {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/mcp/") {
 			s.writeError(w, http.StatusForbidden, "MCP 管理接口仅限本机控制台访问")
 			return
 		}
 		cfg := s.configMgr.Get()
-		if !isLoopback && s.elevated && cfg.AuthToken == "" {
+		if s.elevated && cfg.AuthToken == "" {
 			s.writeError(w, http.StatusForbidden, "管理员模式请先设置访问密码，再开启局域网访问")
 			return
 		}
-		if !isLoopback && !cfg.LANEnabled {
+		if !cfg.LANEnabled {
 			s.writeError(w, http.StatusForbidden, "局域网访问已关闭，请在电脑端控制台的设置中开启")
 			return
 		}
@@ -241,11 +173,6 @@ func (s *Server) withAuthToken(next http.Handler) http.Handler {
 		if candidate == "" {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="autonexus"`)
 			s.writeError(w, http.StatusUnauthorized, "访问密码错误或缺失，请在打开的页面中输入访问密码")
-			return
-		}
-		if isLoopback && s.sessionToken != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(s.sessionToken)) == 1 {
-			s.recordAuthResult(true)
-			next.ServeHTTP(w, r)
 			return
 		}
 		if config.VerifyAuthToken(cfg.AuthToken, candidate) {
@@ -264,7 +191,7 @@ func (s *Server) withAuthToken(next http.Handler) http.Handler {
 
 // sameOriginRequest 校验状态变更请求的来源：浏览器对 POST/PUT/DELETE 恒携带 Origin，
 // 同源请求的 Origin 主机部分必然等于 r.Host (本机浏览器与回环、局域网手机与自身地址皆然)；
-// 非浏览器客户端 (curl/脚本) 不携带 Origin，凭据校验由后续鉴权逻辑兜底
+// 非浏览器客户端不携带 Origin，按后续回环或局域网访问策略处理。
 func sameOriginRequest(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -324,7 +251,6 @@ func requestToken(r *http.Request) string {
 }
 
 func (s *Server) setupRoutes() {
-	s.mux.HandleFunc("POST /api/v1/auth/exchange", s.handleAuthExchange)
 	s.mux.HandleFunc("GET /api/v1/system/logon-startup", s.handleLogonStartup)
 	s.mux.HandleFunc("POST /api/v1/system/logon-startup", s.handleLogonStartup)
 	// REST API
@@ -351,7 +277,7 @@ func (s *Server) setupRoutes() {
 	// 本地/宿主机文件浏览器 API
 	s.mux.HandleFunc("GET /api/v1/fs/browse", s.handleBrowseFS)
 
-	// MCP 控制台配置与审计 API（仅接受控制台凭据，绝不接受 MCP Token）
+	// MCP 控制台配置与审计 API（仅限本机回环）
 	s.mux.HandleFunc("GET /api/v1/mcp/config", s.handleGetMCPConfig)
 	s.mux.HandleFunc("POST /api/v1/mcp/config", s.handleUpdateMCPConfig)
 	s.mux.HandleFunc("POST /api/v1/mcp/token/rotate", s.handleRotateMCPToken)
@@ -372,7 +298,13 @@ func (s *Server) setupRoutes() {
 	})
 	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(indexHTML)
+		w.Header().Set("Cache-Control", "no-store")
+		html := strings.Replace(string(indexHTML), "<title>AutoNexus</title>", "<title>"+s.consoleTitle+"</title>", 1)
+		switch theme := s.configMgr.Get().Theme; theme {
+		case "light", "dark":
+			html = strings.Replace(html, `data-theme="auto"`, `data-theme="`+theme+`"`, 1)
+		}
+		_, _ = w.Write([]byte(html))
 	})
 	s.mux.HandleFunc("GET /assets/redesign.css", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
@@ -398,9 +330,10 @@ func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.engine.GetStatus()
 	s.writeJSON(w, http.StatusOK, struct {
 		engine.StatusSnapshot
-		AuthRequired bool `json:"auth_required"`
-		LocalSession bool `json:"local_session"`
-	}{status, s.elevated, s.localSessionRequest(r)})
+		Elevated              bool `json:"elevated"`
+		LocalAccess           bool `json:"local_access"`
+		LogonStartupAvailable bool `json:"logon_startup_available"`
+	}{status, s.elevated, isLoopbackRequest(r), s.logonStartup != nil})
 }
 
 func (s *Server) handleStartQueue(w http.ResponseWriter, r *http.Request) {
@@ -503,7 +436,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]string{"message": "设置已保存"})
 }
 
-// handleUpdateAuthToken 设置自定义访问密码；传空串表示清除密码回到免密访问
+// handleUpdateAuthToken 设置局域网访问密码；传空串清除密码，本机始终免密。
 func (s *Server) handleUpdateAuthToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
@@ -524,9 +457,9 @@ func (s *Server) handleUpdateAuthToken(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		message := "访问密码已清除，所有设备可直接访问"
+		message := "局域网访问密码已清除"
 		if s.elevated {
-			message = "访问密码已清除，仅本机桌面可访问"
+			message = "局域网访问密码已清除，仅本机可访问"
 		}
 		s.writeJSON(w, http.StatusOK, map[string]string{"message": message})
 		return

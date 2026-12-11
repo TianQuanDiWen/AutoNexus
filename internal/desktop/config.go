@@ -5,7 +5,6 @@ type Config struct {
 	Title       string
 	URL         string
 	StartInTray bool
-	ConsoleURL  func() string
 	OnLANURL    func() string
 	OnStopQueue func()
 }

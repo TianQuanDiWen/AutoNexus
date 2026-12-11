@@ -3,6 +3,7 @@ package desktop
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,7 @@ func SecureDLLSearch() error {
 	return windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
 }
 
-// OpenBrowser 不等待浏览器退出，高权宿主仅使用同账号 Explorer 普通令牌。
+// OpenBrowser 不等待浏览器退出，按同账号交互桌面的权限启动浏览器。
 func OpenBrowser(url string) error {
 	if !strings.HasPrefix(url, "http://127.0.0.1:") {
 		return errors.New("仅支持本机控制台地址")
@@ -38,7 +39,9 @@ func OpenBrowser(url string) error {
 		if err != nil {
 			return err
 		}
-		defer token.Close()
+		if token != 0 {
+			defer token.Close()
+		}
 	}
 	start := func(path string, args ...string) error {
 		if token == 0 {
@@ -87,7 +90,7 @@ func OpenBrowser(url string) error {
 	return start(filepath.Join(systemDir, "rundll32.exe"), filepath.Join(systemDir, "url.dll")+",FileProtocolHandler", url)
 }
 
-// explorerToken 仅复制当前交互会话、同账号的中完整性令牌，不改变宿主权限。
+// explorerToken 仅使用当前交互会话、同账号的 Explorer；已提权桌面可直接启动。
 func explorerToken() (windows.Token, error) {
 	hwnd, _, _ := procGetShellWindow.Call()
 	if hwnd == 0 {
@@ -122,20 +125,71 @@ func explorerToken() (windows.Token, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !user.User.Sid.Equals(own.User.Sid) || source.IsElevated() {
-		return 0, errors.New("Explorer 不是当前账号的普通权限进程")
+	if !user.User.Sid.Equals(own.User.Sid) {
+		return 0, errors.New("Explorer 不属于当前账号")
 	}
-	// 完整性 SID 固定为 S-1-16-RID，缓冲区容纳标签结构和 SID。
-	var buf [128]byte
-	var size uint32
-	if err := windows.GetTokenInformation(source, windows.TokenIntegrityLevel, &buf[0], uint32(len(buf)), &size); err != nil {
-		return 0, err
-	}
-	label := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0]))
-	if label.Label.Sid.String() != "S-1-16-8192" {
-		return 0, fmt.Errorf("Explorer 完整性级别不是 Medium: %s", label.Label.Sid)
+	if source.IsElevated() {
+		// 当前交互桌面本身已提权，无需复制普通令牌。
+		return 0, nil
 	}
 	var token windows.Token
 	err = windows.DuplicateTokenEx(source, windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ADJUST_SESSIONID, nil, windows.SecurityImpersonation, windows.TokenPrimary, &token)
 	return token, err
+}
+
+// 使用精确标题和 Edge App 窗口类匹配，不把标题当作安全凭据。
+var (
+	procEnumWindows     = user32.NewProc("EnumWindows")
+	procIsWindowVisible = user32.NewProc("IsWindowVisible")
+	procGetClassNameW   = user32.NewProc("GetClassNameW")
+	procGetWindowTextW  = user32.NewProc("GetWindowTextW")
+	procIsIconic        = user32.NewProc("IsIconic")
+	procShowWindow      = user32.NewProc("ShowWindow")
+	procFlashWindow     = user32.NewProc("FlashWindow")
+)
+
+type consoleWindowSearch struct {
+	title string
+	hwnd  uintptr
+}
+
+var enumConsoleWindow = windows.NewCallback(func(hwnd, param uintptr) uintptr {
+	search := (*consoleWindowSearch)(unsafe.Pointer(param))
+	if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+		return 1
+	}
+	var class [128]uint16
+	procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+	if windows.UTF16ToString(class[:]) != "Chrome_WidgetWin_1" {
+		return 1
+	}
+	var title [256]uint16
+	procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)))
+	if windows.UTF16ToString(title[:]) != search.title {
+		return 1
+	}
+	search.hwnd = hwnd
+	return 0
+})
+
+func findConsoleWindow(title string) uintptr {
+	search := consoleWindowSearch{title: title}
+	procEnumWindows.Call(enumConsoleWindow, uintptr(unsafe.Pointer(&search)))
+	return search.hwnd
+}
+
+func reuseConsoleWindow(title string) bool {
+	hwnd := findConsoleWindow(title)
+	if hwnd == 0 {
+		return false
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		procShowWindow.Call(hwnd, 9) // SW_RESTORE
+	}
+	if ok, _, _ := procSetForegroundWindow.Call(hwnd); ok == 0 {
+		// 系统拒绝抢占前台时提示现有窗口，不创建重复窗口。
+		procFlashWindow.Call(hwnd, 1)
+		log.Printf("控制台窗口已存在，系统未授予前台权限")
+	}
+	return true
 }

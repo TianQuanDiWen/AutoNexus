@@ -186,7 +186,7 @@ func TestProbeAutoNexusServiceWhenRealServerAuthAndThrottled(t *testing.T) {
 	b := executor.NewBroadcaster(10)
 	eng := engine.NewEngine(cfgMgr, executor.NewRunner(b), b)
 	defer eng.Close()
-	srv := server.NewServer(cfgMgr, eng, b)
+	srv := server.NewServer(cfgMgr, eng, b, cfgMgr.Get().Port)
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

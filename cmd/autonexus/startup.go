@@ -13,8 +13,6 @@ import (
 	"autonexus/internal/desktop"
 )
 
-const desktopWindowTitle = "AutoNexus 自动化总控平台"
-
 type startupState uint8
 
 const (
@@ -87,7 +85,7 @@ func restoreScheduledStartup(port int) error {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if ready {
-		return startupNotice("AutoNexus 后台已启动，但无法通知托盘打开控制台。请使用访问密码访问 "+url+"。", false)
+		return startupNotice("AutoNexus 后台已启动，但无法通知托盘打开控制台。请直接打开 "+url+"（无需密码）。", false)
 	}
 	return startupNotice("已请求 Windows 登录任务启动，但未确认后台服务就绪，请检查任务计划。", false)
 }

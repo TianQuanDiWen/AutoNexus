@@ -12,6 +12,8 @@ var (
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	procSetForegroundWindow         = user32.NewProc("SetForegroundWindow")
+	procSetTimer                    = user32.NewProc("SetTimer")
+	procKillTimer                   = user32.NewProc("KillTimer")
 	procDefWindowProcW              = user32.NewProc("DefWindowProcW")
 	procRegisterClassExW            = user32.NewProc("RegisterClassExW")
 	procUnregisterClassW            = user32.NewProc("UnregisterClassW")
@@ -50,6 +52,7 @@ var (
 const (
 	WM_DESTROY   = 0x0002
 	WM_CLOSE     = 0x0010
+	WM_TIMER     = 0x0113
 	WM_APP       = 0x8000
 	WM_TRAYICON  = WM_APP + 101
 	WM_LBUTTONUP = 0x0202
@@ -74,6 +77,8 @@ const (
 	IMAGE_ICON      = 1
 	LR_DEFAULTSIZE  = 0x00000040
 	MSGFLT_ALLOW    = 1
+
+	consoleOpeningTimer = 1
 
 	ID_MENU_SHOW     = 2001
 	ID_MENU_COPY_LAN = 2002

@@ -78,7 +78,7 @@ type Config struct {
 	Host            string        `json:"host"`             // 监听地址，默认 0.0.0.0 供局域网访问
 	Port            int           `json:"port"`             // 监听端口，默认 18080
 	LANEnabled      bool          `json:"lan_enabled"`      // 局域网访问开关；关闭后仅本机 (127.0.0.1) 可打开控制台
-	AuthToken       string        `json:"auth_token"`       // 访问密码；留空表示不设密码 (局域网开启时界面会红字提醒)
+	AuthToken       string        `json:"auth_token"`       // 局域网访问密码；本机回环始终免密
 	Theme           string        `json:"theme"`            // 界面主题: auto(跟随系统深浅色)/dark/light
 	ScheduleEnabled bool          `json:"schedule_enabled"` // 是否开启每日自动定时调度
 	ScheduleTime    string        `json:"schedule_time"`    // 每日自动调度启动时间 (如 "04:05")
@@ -552,7 +552,16 @@ func (m *Manager) saveTodayScheduleLocked(value string) error {
 	return nil
 }
 
-// UpdateAuthToken 更新访问密码并落盘，传空串表示清除密码 (免密访问)；非空密码始终存储为 PBKDF2 哈希。
+// ConsoleTitle 使用实际监听端口区分控制台窗口，默认端口保持原有标题。
+func ConsoleTitle(port int) string {
+	const title = "AutoNexus - 自动化任务批量调度"
+	if port == 18080 {
+		return title
+	}
+	return fmt.Sprintf("%s (:%d)", title, port)
+}
+
+// UpdateAuthToken 更新局域网访问密码并落盘；非空密码始终存储为 PBKDF2 哈希。
 func (m *Manager) UpdateAuthToken(token string) error {
 	stored := token
 	if stored != "" {

@@ -1,10 +1,16 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>AutoNexus - 自动化任务批量调度</title>
+  <title>AutoNexus</title>
   <link rel="icon" type="image/svg+xml" href="/assets/app-icon.svg">
+  <script>
+    // 在 CSS 加载前确定首帧主题，显式主题由服务端注入。
+    if (document.documentElement.dataset.theme === "auto") {
+      document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+  </script>
   <style>
     :root {
       --bg: #090d16;
@@ -296,7 +302,7 @@
     <div class="header-actions"><div class="ws-indicator" role="status">
       <div id="wsDot" class="dot"></div>
       <span id="wsText">连接中...</span>
-    </div><button id="btnMCPModal" class="btn btn-secondary btn-sm" onclick="openMCPModal()">接入与权限</button><button class="btn btn-secondary btn-sm" onclick="openSettingsModal()">设置</button></div>
+    </div><button id="btnMCPModal" hidden class="btn btn-secondary btn-sm" onclick="openMCPModal()">接入与权限</button><button class="btn btn-secondary btn-sm" onclick="openSettingsModal()">设置</button></div>
   </header>
 
   <main class="container">
@@ -355,7 +361,7 @@
         </div>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--card-border);">
-        <span>界面主题<small style="display:block;color:var(--text-muted);">跟随系统时，界面与标题栏实时响应系统深浅色切换</small></span>
+        <span>界面主题<small style="display:block;color:var(--text-muted);">跟随系统时，页面实时响应系统深浅色切换</small></span>
         <select id="selTheme" class="form-input" style="width:118px;" aria-label="界面主题" onchange="updateThemeSetting()"><option value="auto">跟随系统</option><option value="dark">深色</option><option value="light">浅色</option></select>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--card-border);">
@@ -363,7 +369,7 @@
         <label class="switch"><input type="checkbox" id="chkLANAccess" aria-label="开启局域网访问" onchange="updateLANAccess()"><span class="slider"></span></label>
       </div>
       <div style="padding:12px 0 0;">
-        <span>访问密码<small style="display:block;color:var(--text-muted);">其他设备打开页面时需输入；留空保存表示不设密码</small></span>
+        <span>局域网访问密码（本机免密，局域网生效）<small style="display:block;color:var(--text-muted);">其他设备访问时需输入密码；留空不修改，清除请点击下方按钮</small></span>
         <div style="display:flex;gap:8px;margin-top:8px;">
           <input type="password" id="inpAuthToken" class="form-input" aria-label="设置访问密码" placeholder="至少 6 位，留空则不修改" autocomplete="new-password" style="flex:1;">
           <button type="button" class="btn btn-secondary btn-sm" onclick="updateAuthToken()">保存</button>
@@ -778,13 +784,8 @@
       closeFileBrowser();
     }
 
-    // Edge 若复用当前页面并只更新 fragment，也要完成兑换后刷新连接。
-    window.addEventListener('hashchange', async () => {
-      if (await initConsoleSession()) location.reload();
-    });
     // 启动初始化
-    window.addEventListener('DOMContentLoaded', async () => {
-      await initConsoleSession();
+    window.addEventListener('DOMContentLoaded', () => {
       connectWS();
       fetchStatus();
       setInterval(fetchStatus, 1000);

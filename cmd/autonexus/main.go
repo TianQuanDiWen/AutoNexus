@@ -69,7 +69,7 @@ func run() error {
 		if *startInTray && !*noUI {
 			return nil
 		}
-		return startupNotice("AutoNexus 已在运行或正在启动。若没有托盘，请通过实际配置端口及访问密码打开控制台。", *noUI)
+		return startupNotice("AutoNexus 已在运行或正在启动。若没有托盘，请通过本机实际配置端口打开控制台（无需密码）。", *noUI)
 	}
 	releaseInstance, err := acquireInstance(*startInTray && admin)
 	if err != nil {
@@ -177,13 +177,14 @@ func run() error {
 			if !*noUI && desktop.NotifyExistingConsole() {
 				return nil
 			}
-			message := fmt.Sprintf("AutoNexus 已在运行，控制台：%s。请使用访问密码访问（普通权限未设密码时可直接访问）。", localURL)
+			message := fmt.Sprintf("AutoNexus 已在运行，控制台：%s。本机访问无需密码。", localURL)
 			return startupNotice(message, *noUI)
 		}
 		message := fmt.Sprintf("AutoNexus 无法监听 %s。请检查端口是否被占用，以及主机地址是否有效。\n\n详细信息：%v", listenAddr, err)
 		return startupNotice(message, *noUI)
 	}
 	defer listener.Close()
+	port = listener.Addr().(*net.TCPAddr).Port
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -209,8 +210,8 @@ func run() error {
 	logDir := filepath.Join(filepath.Dir(cfgMgr.FilePath()), "logs")
 	broadcaster.SetLogDir(logDir)
 	eng := engine.NewEngine(cfgMgr, executor.NewRunner(broadcaster), broadcaster)
-	srv := server.NewServer(cfgMgr, eng, broadcaster)
-	srv.RequireAuthentication(runtime.GOOS == "windows" && admin)
+	srv := server.NewServer(cfgMgr, eng, broadcaster, port)
+	srv.SetElevated(runtime.GOOS == "windows" && admin)
 	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger(filepath.Join(logDir, "mcp-audit.jsonl"))))
 	if !*noUI {
 		srv.SetLogonStartup(func(enabled *bool) (map[string]string, bool) {
@@ -250,10 +251,9 @@ func run() error {
 	if !*noUI {
 		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 		dCfg := desktop.Config{
-			Title:       desktopWindowTitle,
+			Title:       config.ConsoleTitle(port),
 			URL:         baseURL,
 			StartInTray: *startInTray,
-			ConsoleURL:  func() string { return baseURL + "/#ticket=" + srv.IssueConsoleTicket() },
 			OnLANURL: func() string {
 				c := cfgMgr.Get()
 				if !c.LANEnabled || (runtime.GOOS == "windows" && admin && c.AuthToken == "") {
@@ -265,7 +265,7 @@ func run() error {
 		}
 		if err := desktop.Run(ctx, dCfg); err != nil {
 			// 托盘失败不停止已就绪的调度和 MCP。
-			go desktop.ShowStartupError("AutoNexus 托盘启动失败", fmt.Sprintf("后台仍在运行，请通过 %s 使用访问密码访问控制台。\n%v", baseURL, err))
+			go desktop.ShowStartupError("AutoNexus 托盘启动失败", fmt.Sprintf("后台仍在运行，请通过 %s 打开控制台（无需密码）。\n%v", baseURL, err))
 			<-ctx.Done()
 		} else {
 			stop()

@@ -8,6 +8,7 @@ import (
 	"log"
 	"runtime"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -22,6 +23,7 @@ type App struct {
 	trayRegistered bool
 	taskbarCreated uint32
 	openMessage    uint32
+	openingUntil   time.Time
 }
 
 var activeApp atomic.Pointer[App]
@@ -47,8 +49,14 @@ func (a *App) handleWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		procDestroyWindow.Call(hwnd)
 		return 0
 	case WM_DESTROY:
+		a.finishOpening()
 		a.removeTrayIcon()
 		procPostQuitMessage.Call(0)
+		return 0
+	case WM_TIMER:
+		if wp == consoleOpeningTimer && (findConsoleWindow(a.cfg.Title) != 0 || !time.Now().Before(a.openingUntil)) {
+			a.finishOpening()
+		}
 		return 0
 	case WM_TRAYICON:
 		switch lp {
@@ -76,9 +84,28 @@ func (a *App) handleWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 }
 
 func (a *App) openConsole() {
-	if err := OpenBrowser(a.cfg.ConsoleURL()); err != nil {
-		// 不阻塞消息循环，也不退出后台。
-		go ShowStartupError("AutoNexus 控制台打开失败", "后台仍在运行，请使用访问密码打开 "+a.cfg.URL+"。\n"+err.Error())
+	if reuseConsoleWindow(a.cfg.Title) {
+		a.finishOpening()
+		return
+	}
+	if time.Now().Before(a.openingUntil) {
+		return
+	}
+	if err := OpenBrowser(a.cfg.URL); err != nil {
+		go ShowStartupError("AutoNexus 控制台打开失败", "后台仍在运行，请直接打开 "+a.cfg.URL+"（无需密码）。\n"+err.Error())
+		return
+	}
+	// 浏览器窗口尚未出现时合并重复打开请求；出现后立即解除等待。
+	a.openingUntil = time.Now().Add(10 * time.Second)
+	if ok, _, _ := procSetTimer.Call(a.hwnd, consoleOpeningTimer, 100, 0); ok == 0 {
+		log.Printf("无法创建控制台启动计时器")
+	}
+}
+
+func (a *App) finishOpening() {
+	if !a.openingUntil.IsZero() {
+		procKillTimer.Call(a.hwnd, consoleOpeningTimer)
+		a.openingUntil = time.Time{}
 	}
 }
 

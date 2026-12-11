@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +37,7 @@ func setupTestServer(t *testing.T) (*Server, *config.Manager, *engine.Engine) {
 	broadcaster := executor.NewBroadcaster(50)
 	runner := executor.NewRunner(broadcaster)
 	eng := engine.NewEngine(cfgMgr, runner, broadcaster)
-	srv := NewServer(cfgMgr, eng, broadcaster)
+	srv := NewServer(cfgMgr, eng, broadcaster, cfgMgr.Get().Port)
 	audit := mcpserver.NewAuditLogger(filepath.Join(tempDir, "logs", "mcp-audit.jsonl"))
 	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, audit))
 	t.Cleanup(func() {
@@ -55,46 +54,7 @@ func authedRequest(method, target string, body io.Reader, token string) *http.Re
 	return req
 }
 
-func TestLocalConsoleTicket(t *testing.T) {
-	srv, _, _ := setupTestServer(t)
-	srv.RequireAuthentication(true)
-	exchange := func(ticket, remote, host, origin string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", "/api/v1/auth/exchange", strings.NewReader(fmt.Sprintf(`{"ticket":%q}`, ticket)))
-		req.RemoteAddr, req.Host = remote, host
-		req.Header.Set("Origin", origin)
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		return rec
-	}
-	const local, host = "127.0.0.1:1234", "127.0.0.1:18080"
-	const origin = "http://" + host
-	ticket := srv.IssueConsoleTicket()
-	for _, tc := range [][3]string{
-		{"192.168.3.4:1234", host, origin},
-		{local, "example.test", "http://example.test"},
-		{local, host, "http://example.test"},
-		{local, host, ""},
-	} {
-		if rec := exchange(ticket, tc[0], tc[1], tc[2]); rec.Code != 403 {
-			t.Fatalf("external exchange allowed: %d", rec.Code)
-		}
-	}
-	rec := exchange(ticket, local, host, origin)
-	var result map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 || result["session_token"] != srv.SessionToken() || rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("valid exchange failed: %d %v", rec.Code, err)
-	}
-	if rec := exchange(ticket, local, host, origin); rec.Code != 401 {
-		t.Fatal("ticket replay succeeded")
-	}
-	ticket = srv.IssueConsoleTicket()
-	srv.ticketUntil = time.Now().Add(-time.Second)
-	if rec := exchange(ticket, local, host, origin); rec.Code != 401 {
-		t.Fatal("expired ticket accepted")
-	}
-}
-
-func TestLogonStartupRequiresLocalSession(t *testing.T) {
+func TestLogonStartupRequiresLocalBrowser(t *testing.T) {
 	srv, mgr, _ := setupTestServer(t)
 	if err := mgr.UpdateAuthToken("test-password"); err != nil {
 		t.Fatal(err)
@@ -126,27 +86,31 @@ func TestLogonStartupRequiresLocalSession(t *testing.T) {
 		}
 	}
 	const local, origin = "127.0.0.1:1234", "http://127.0.0.1:18080"
-	session := srv.SessionToken()
-	check("POST", local, origin, "", "", 403)
-	check("POST", local, origin, "test-password", "", 403)
-	check("POST", local, origin, "mcp-token", "", 403)
-	check("POST", local, origin, "", "?token="+session, 403)
-	check("POST", "192.168.3.4:1234", origin, session, "", 403)
-	check("POST", local, "http://evil.test", session, "", 403)
-	check("GET", local, "", session, "", 403)
+	reqStatus := httptest.NewRequest("GET", "/api/v1/status", nil)
+	reqStatus.RemoteAddr, reqStatus.Host = local, "127.0.0.1:18080"
+	recStatus := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recStatus, reqStatus)
+	if !bytes.Contains(recStatus.Body.Bytes(), []byte(`"logon_startup_available":true`)) {
+		t.Fatal("desktop server must advertise logon startup")
+	}
+	check("POST", "192.168.3.4:1234", origin, "test-password", "", 403)
+	check("GET", "192.168.3.4:1234", origin, "test-password", "", 403)
+	check("POST", local, "http://evil.test", "", "", 403)
+	check("POST", local, "", "", "", 403)
+	check("GET", local, "", "", "", 403)
 	if calls != 0 {
 		t.Fatal("unauthorized request reached logon operation")
 	}
-	check("GET", local, "same-origin", session, "", 200)
-	check("POST", local, origin, session, "", 200)
+	check("GET", local, "same-origin", "", "", 200)
+	check("POST", local, origin, "", "", 200)
 	if calls != 2 || !restarted {
-		t.Fatal("local session operation not completed")
+		t.Fatal("local browser operation not completed")
 	}
 }
 
 func TestElevatedHostAuthentication(t *testing.T) {
 	srv, _, _ := setupTestServer(t)
-	srv.RequireAuthentication(true)
+	srv.SetElevated(true)
 	check := func(method, path, body, token string, local bool, want int) {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -166,22 +130,20 @@ func TestElevatedHostAuthentication(t *testing.T) {
 			t.Fatal("missing authentication challenge")
 		}
 	}
-	session := srv.SessionToken()
 	check("GET", "/", "", "", true, 200)
-	check("GET", "/api/v1/status", "", "", true, 401)
-	check("GET", "/ws/logs", "", "", true, 401)
-	check("POST", "/api/v1/auth/token", `{"token":"test-password"}`, "", true, 401)
-	check("GET", "/api/v1/status", "", session, true, 200)
-	check("GET", "/api/v1/status", "", session, false, 403)
-	check("POST", "/api/v1/auth/token", `{"token":"test-password"}`, session, true, 200)
+	check("GET", "/api/v1/status", "", "", true, 200)
+	check("GET", "/api/v1/status", "", "", false, 403)
+	check("POST", "/api/v1/auth/token", `{"token":"test-password"}`, "", true, 200)
+	check("GET", "/api/v1/status", "", "", true, 200)
 	check("GET", "/api/v1/status", "", "test-password", false, 200)
-	check("GET", "/api/v1/status", "", session, false, 401)
-	check("POST", "/api/v1/auth/token", `{"token":""}`, session, true, 400)
-	check("POST", "/api/v1/settings", `{"lan_enabled":false}`, session, true, 200)
-	check("POST", "/api/v1/auth/token", `{"token":""}`, session, true, 200)
-	check("POST", "/api/v1/settings", `{"lan_enabled":true}`, session, true, 400)
-	check("GET", "/api/v1/status", "", "", true, 401)
-	check("GET", "/api/v1/status", "", session, true, 200)
+	check("GET", "/api/v1/status", "", "wrong-password", false, 401)
+	check("GET", "/api/v1/status", "", "", false, 401)
+	check("POST", "/api/v1/auth/token", `{"token":""}`, "", true, 400)
+	check("POST", "/api/v1/settings", `{"lan_enabled":false}`, "", true, 200)
+	check("GET", "/api/v1/status", "", "test-password", false, 403)
+	check("POST", "/api/v1/auth/token", `{"token":""}`, "", true, 200)
+	check("POST", "/api/v1/settings", `{"lan_enabled":true}`, "", true, 400)
+	check("GET", "/api/v1/status", "", "", true, 200)
 }
 
 func TestServerAccessControl(t *testing.T) {
@@ -232,14 +194,14 @@ func TestServerAccessControl(t *testing.T) {
 		t.Fatalf("Expected 200 with valid query password, got %d", recQuery.Code)
 	}
 
-	// 5. 设密码后回环不再免密：无凭据访问 127.0.0.1 / localhost 一律 -> 401
+	// 5. 设置局域网密码后，本机回环仍免密。
 	recLocal := httptest.NewRecorder()
 	reqLocal := httptest.NewRequest("GET", "/api/v1/status", nil)
 	reqLocal.RemoteAddr = "127.0.0.1:54321"
 	reqLocal.Host = "127.0.0.1:18080"
 	srv.Handler().ServeHTTP(recLocal, reqLocal)
-	if recLocal.Code != http.StatusUnauthorized {
-		t.Fatalf("Expected 401 for loopback request without credentials after password set, got %d", recLocal.Code)
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for loopback request without credentials after password set, got %d", recLocal.Code)
 	}
 
 	recLocalhost := httptest.NewRecorder()
@@ -247,33 +209,13 @@ func TestServerAccessControl(t *testing.T) {
 	reqLocalhost.RemoteAddr = "127.0.0.1:54321"
 	reqLocalhost.Host = "localhost:18080"
 	srv.Handler().ServeHTTP(recLocalhost, reqLocalhost)
-	if recLocalhost.Code != http.StatusUnauthorized {
-		t.Fatalf("Expected 401 for localhost request without credentials after password set, got %d", recLocalhost.Code)
+	if recLocalhost.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for localhost request without credentials after password set, got %d", recLocalhost.Code)
 	}
 
-	// 5a. 回环携带内存会话令牌 (本地桌面会话) -> 200
-	recSession := httptest.NewRecorder()
-	reqSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
-	reqSession.RemoteAddr = "127.0.0.1:54321"
-	reqSession.Host = "127.0.0.1:18080"
-	srv.Handler().ServeHTTP(recSession, reqSession)
-	if recSession.Code != http.StatusOK {
-		t.Fatalf("Expected 200 for loopback request with desktop session token, got %d", recSession.Code)
-	}
-
-	// 5b. 非回环携带会话令牌不得放行 -> 401
-	recExtSession := httptest.NewRecorder()
-	reqExtSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
-	reqExtSession.RemoteAddr = "192.168.3.50:54321"
-	reqExtSession.Host = "192.168.3.9:18080"
-	srv.Handler().ServeHTTP(recExtSession, reqExtSession)
-	if recExtSession.Code != http.StatusUnauthorized {
-		t.Fatalf("Expected 401 for non-loopback request using session token, got %d", recExtSession.Code)
-	}
-
-	// 5c. DNS rebinding 封堵：来源是回环但 Host 是外部域名，即使携带会话令牌也不得放行 -> 401
+	// DNS rebinding：回环来源但 Host 是外部域名，不享受免密。
 	recRebind := httptest.NewRecorder()
-	reqRebind := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
+	reqRebind := httptest.NewRequest("GET", "/api/v1/status", nil)
 	reqRebind.RemoteAddr = "127.0.0.1:54321"
 	reqRebind.Host = "evil.example.com:18080"
 	srv.Handler().ServeHTTP(recRebind, reqRebind)
@@ -421,7 +363,7 @@ func TestServerLANDisabled(t *testing.T) {
 		t.Fatalf("Expected 200 for loopback request with LAN disabled and no password, got %d", recLocal.Code)
 	}
 
-	// 设置密码后，即便局域网关闭，回环仍必须携带密码或会话令牌
+	// 局域网关闭且已设密码时，回环仍免密。
 	if err := cfgMgr.UpdateAuthToken("local-pass-1"); err != nil {
 		t.Fatalf("UpdateAuthToken failed: %v", err)
 	}
@@ -430,17 +372,10 @@ func TestServerLANDisabled(t *testing.T) {
 	reqLocalNoAuth.RemoteAddr = "[::1]:54321"
 	reqLocalNoAuth.Host = "localhost:18080"
 	srv.Handler().ServeHTTP(recLocalNoAuth, reqLocalNoAuth)
-	if recLocalNoAuth.Code != http.StatusUnauthorized {
-		t.Fatalf("Expected 401 for loopback request without credentials after password set, got %d", recLocalNoAuth.Code)
+	if recLocalNoAuth.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for loopback request without credentials after password set, got %d", recLocalNoAuth.Code)
 	}
-	recLocalSession := httptest.NewRecorder()
-	reqLocalSession := authedRequest("GET", "/api/v1/status", nil, srv.SessionToken())
-	reqLocalSession.RemoteAddr = "[::1]:54321"
-	reqLocalSession.Host = "localhost:18080"
-	srv.Handler().ServeHTTP(recLocalSession, reqLocalSession)
-	if recLocalSession.Code != http.StatusOK {
-		t.Fatalf("Expected 200 for loopback request with session token when LAN disabled, got %d", recLocalSession.Code)
-	}
+
 }
 
 func TestServerAuthTokenUpdate(t *testing.T) {
@@ -519,7 +454,7 @@ func TestServerMissingCredentialsBypassAuthThrottle(t *testing.T) {
 }
 
 func TestServerGetStatusAndWebUI(t *testing.T) {
-	srv, _, _ := setupTestServer(t)
+	srv, mgr, _ := setupTestServer(t)
 
 	// 测试 GET /api/v1/status (局域网开放且未设密码，无需凭据；鉴权场景由 TestServerAccessControl 覆盖)
 	req := httptest.NewRequest("GET", "/api/v1/status", nil)
@@ -530,9 +465,15 @@ func TestServerGetStatusAndWebUI(t *testing.T) {
 		t.Fatalf("Expected status 200, got %d", rec.Code)
 	}
 
-	var status engine.StatusSnapshot
+	var status struct {
+		engine.StatusSnapshot
+		LogonStartupAvailable bool `json:"logon_startup_available"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
 		t.Fatalf("Failed to parse status response: %v", err)
+	}
+	if status.LogonStartupAvailable {
+		t.Fatal("headless server must not advertise logon startup")
 	}
 	if status.State != engine.StateIdle {
 		t.Fatalf("Expected state IDLE, got %s", status.State)
@@ -546,8 +487,24 @@ func TestServerGetStatusAndWebUI(t *testing.T) {
 	if recUI.Code != http.StatusOK {
 		t.Fatalf("Expected status 200 for index.html, got %d", recUI.Code)
 	}
-	if !bytes.Contains(recUI.Body.Bytes(), []byte("AutoNexus")) {
-		t.Fatalf("Expected body to contain AutoNexus")
+	if !bytes.Contains(recUI.Body.Bytes(), []byte("<title>AutoNexus - 自动化任务批量调度</title>")) {
+		t.Fatal("default console title changed")
+	}
+	override := NewServer(mgr, srv.engine, srv.broadcaster, 18081)
+	recOverride := httptest.NewRecorder()
+	override.Handler().ServeHTTP(recOverride, httptest.NewRequest("GET", "http://example.test:9999/", nil))
+	if !bytes.Contains(recOverride.Body.Bytes(), []byte("<title>AutoNexus - 自动化任务批量调度 (:18081)</title>")) {
+		t.Fatal("console title must use actual listener port, not Host")
+	}
+	for _, theme := range []string{"light", "dark", "auto"} {
+		if err := mgr.UpdateSettings(nil, theme); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+		if !bytes.Contains(rec.Body.Bytes(), []byte(`<html lang="zh-CN" data-theme="`+theme+`">`)) || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected current theme %s in uncached HTML", theme)
+		}
 	}
 }
 
@@ -1342,7 +1299,7 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 		"directories":      []map[string]string{{"path": t.TempDir(), "mode": "ro"}},
 	})
 	recCfg := httptest.NewRecorder()
-	reqCfg := authedRequest("POST", "/api/v1/mcp/config", bytes.NewReader(cfgBody), srv.SessionToken())
+	reqCfg := httptest.NewRequest("POST", "/api/v1/mcp/config", bytes.NewReader(cfgBody))
 	reqCfg.RemoteAddr = "127.0.0.1:50000"
 	reqCfg.Host = "127.0.0.1:18080"
 	srv.Handler().ServeHTTP(recCfg, reqCfg)
@@ -1360,14 +1317,14 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 	}
 	mcpTok := cfgResp.GeneratedToken
 
-	// 1. MCP Token 不得访问控制台管理接口 (401)
+	// 1. 正确局域网密码也不能从外部访问 MCP 管理接口。
 	recCrossAPI := httptest.NewRecorder()
-	reqCrossAPI := authedRequest("GET", "/api/v1/mcp/config", nil, mcpTok)
-	reqCrossAPI.RemoteAddr = "127.0.0.1:50000"
-	reqCrossAPI.Host = "127.0.0.1:18080"
+	reqCrossAPI := authedRequest("GET", "/api/v1/mcp/config", nil, "console-pass-1")
+	reqCrossAPI.RemoteAddr = "192.168.3.20:50000"
+	reqCrossAPI.Host = "192.168.3.9:18080"
 	srv.Handler().ServeHTTP(recCrossAPI, reqCrossAPI)
-	if recCrossAPI.Code != http.StatusUnauthorized {
-		t.Fatalf("expected MCP token to be rejected by /api/v1/mcp/config, got %d", recCrossAPI.Code)
+	if recCrossAPI.Code != http.StatusForbidden {
+		t.Fatalf("expected LAN password to be rejected by /api/v1/mcp/config, got %d", recCrossAPI.Code)
 	}
 
 	// 2. MCP 的局域网访问独立于控制台的局域网开关。
@@ -1398,8 +1355,8 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 		t.Fatalf("expected 200 on loopback /mcp, got %d: %s", recLoopbackMCP.Code, recLoopbackMCP.Body.String())
 	}
 
-	// 4. 控制台密码与桌面 sessionToken 均不得访问 /mcp
-	for _, consoleCred := range []string{"console-pass-1", srv.SessionToken()} {
+	// 4. 回环缺少 MCP Token 或仅有局域网密码仍拒绝。
+	for _, consoleCred := range []string{"", "console-pass-1"} {
 		recCrossMCP := httptest.NewRecorder()
 		reqCrossMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), consoleCred)
 		reqCrossMCP.RemoteAddr = "127.0.0.1:50000"

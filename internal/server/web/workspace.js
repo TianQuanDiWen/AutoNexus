@@ -1,4 +1,4 @@
-// Workspace interactions. Native browser APIs only; bundled into the executable.
+// 工作台交互使用原生浏览器 API，随 EXE 打包。
 let latestStatus = { state: 'IDLE', tasks: [] };
 let cachedTasks = [];
 let currentTaskID = '';
@@ -31,39 +31,11 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// ---- 本地启动会话仅保存在当前浏览器窗口的 sessionStorage ----
+// ---- 局域网访问密码 ----
 const TOKEN_KEY = 'autonexus_token';
-const SESSION_KEY = 'autonexus_local_session';
-function getSessionToken() {
-  try { return sessionStorage.getItem(SESSION_KEY) || ''; } catch { return ''; }
-}
-function isDesktopSession() { return !!getSessionToken(); }
-function clearDesktopSession() {
-  try { sessionStorage.removeItem(SESSION_KEY); } catch {}
-}
 function getAuthToken() {
-  if (isDesktopSession()) return getSessionToken();
+  if (latestStatus.local_access) return '';
   try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
-}
-
-async function initConsoleSession() {
-  const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
-  if (!ticket) return false;
-  // 先清除地址栏中的一次性票据，再兑换会话；刷新时复用 sessionStorage。
-  history.replaceState(null, '', location.pathname + location.search);
-  clearDesktopSession();
-  try {
-    const res = await fetch('/api/v1/auth/exchange', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ticket})
-    });
-    if (!res.ok) throw new Error('登录票据无效');
-    const data = await res.json();
-    sessionStorage.setItem(SESSION_KEY, data.session_token);
-  } catch {
-    notifyUser('本地登录失败，请从托盘重新打开或输入访问密码', true);
-  }
-  return true;
 }
 
 // ---- 界面主题：auto 经 matchMedia 跟随系统 ----
@@ -78,7 +50,7 @@ function applyTheme() {
   return resolved;
 }
 if (window.matchMedia) {
-  try { window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme); } catch (e) { /* 旧浏览器无 addEventListener */ }
+  try { window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (latestStatus.theme === 'auto') applyTheme(); }); } catch (e) { /* 旧浏览器无 addEventListener */ }
 }
 function showAuthGate() {
   try {
@@ -88,7 +60,7 @@ function showAuthGate() {
     overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(10,12,20,.97);display:flex;align-items:center;justify-content:center;padding:24px;';
     overlay.innerHTML = '<div style="width:min(92vw,380px);background:#161a26;border:1px solid #2a3042;border-radius:14px;padding:28px;color:#e5e7eb;text-align:center;">'
       + '<div style="font-size:18px;font-weight:600;margin-bottom:6px;">访问验证</div>'
-      + '<div style="font-size:13px;color:#9aa3b5;margin-bottom:18px;line-height:1.7;">输入访问密码，或从 AutoNexus 托盘重新打开</div>'
+      + '<div style="font-size:13px;color:#9aa3b5;margin-bottom:18px;line-height:1.7;">请输入局域网访问密码</div>'
       + '<input id="authGateInput" type="password" placeholder="访问密码" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #2a3042;background:#0d101a;color:#e5e7eb;font-size:14px;outline:none;">'
       + '<div id="authGateError" style="min-height:18px;font-size:12px;color:#f87171;margin:8px 0;"></div>'
       + '<button id="authGateSubmit" style="width:100%;padding:10px;border:none;border-radius:8px;background:#3b82f6;color:#fff;font-size:14px;cursor:pointer;">进入控制台</button>'
@@ -242,11 +214,8 @@ async function requestAPI(url, options = {}) {
   const response = await fetch(url, options);
   let data;
   try { data = await response.json(); } catch { data = {}; }
-  if (response.status === 401) {
-    clearDesktopSession();
-    showAuthGate();
-  }
-  if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
+  if (response.status === 401) showAuthGate();
+  if (!response.ok) throw Object.assign(new Error(data.error || `请求失败 (${response.status})`), {status: data.status, binding: data.binding});
   return data;
 }
 
@@ -301,7 +270,7 @@ function updateControls() {
 
 function updateConnectionIndicator() {
   const text = !statusAvailable ? '状态连接中断' : !logConnected ? '日志重连中' : '已连接';
-  const limited = statusAvailable && isDesktopSession() && latestStatus.auth_required === false;
+  const limited = statusAvailable && latestStatus.local_access && latestStatus.elevated === false;
   document.getElementById('wsText').textContent = limited ? text + ' · 普通权限，部分任务可能受限' : text;
   document.getElementById('wsDot').className = statusAvailable && logConnected ? 'dot connected' : 'dot';
   const refresh = document.getElementById('btnRefreshLogs');
@@ -341,6 +310,8 @@ function updateElapsedLabels(singleSeconds, totalSeconds) {
 function renderStatus(data) {
   const previousStart = latestStatus.tasks?.find(task => task.id === logScope)?.last_start_time;
   latestStatus = data;
+  document.getElementById('btnMCPModal').hidden = !data.local_access;
+  document.getElementById('logonStartupSetting').hidden = !(data.local_access && data.logon_startup_available);
   statusAvailable = true;
   currentTaskID = data.current_task_id || '';
 
@@ -410,7 +381,6 @@ function renderStatus(data) {
 async function fetchStatus() {
   try {
     const status = await requestAPI('/api/v1/status');
-    if (status.local_session === false) clearDesktopSession();
     renderStatus(status);
     updateSecurityHint();
     applyTheme();
@@ -706,9 +676,9 @@ async function updateAuthToken() {
   input.disabled = true;
   try {
     await requestAPI('/api/v1/auth/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
-    // 桌面端始终使用内存会话令牌，改密后不写入 localStorage；普通浏览器即时切换到新密码以避免 401
+    // 本机无需保存局域网密码；外部浏览器继续使用新密码。
     try {
-      if (isDesktopSession()) localStorage.removeItem(TOKEN_KEY);
+      if (latestStatus.local_access) localStorage.removeItem(TOKEN_KEY);
       else localStorage.setItem(TOKEN_KEY, token);
     } catch (e) {}
     input.value = '';
@@ -723,8 +693,8 @@ async function updateAuthToken() {
 };
 
 async function clearAuthToken() {
-  const message = latestStatus.auth_required
-    ? '确定清除访问密码？清除后仅本机桌面可访问控制台。'
+  const message = latestStatus.elevated
+    ? '确定清除访问密码？清除后仅本机可访问控制台。'
     : '确定清除访问密码？清除后局域网内所有设备都可直接访问本控制台。';
   if (!(await confirmAction(message))) return;
   try {
@@ -752,7 +722,7 @@ function closeSettingsModal() {
 };
 
 async function updateLogonStartup(enabled = null) {
-  if (!isDesktopSession()) return;
+  if (!latestStatus.local_access || !latestStatus.logon_startup_available) return;
   const row = document.getElementById('logonStartupSetting');
   if (row.dataset.pending) return;
   const toggle = document.getElementById('chkLogonStartup');
@@ -763,17 +733,13 @@ async function updateLogonStartup(enabled = null) {
   const previousHint = hint.textContent.split('\n')[0];
   hint.textContent = enabled === null ? '正在读取开机自启状态…' : '正在更新开机自启…';
   try {
-    // 自启只使用本地启动会话，不能回退到普通访问密码。
-    const headers = { Authorization: 'Bearer ' + getSessionToken() };
-    const options = { headers };
+    const options = {};
     if (enabled !== null) {
       options.method = 'POST';
-      headers['Content-Type'] = 'application/json';
+      options.headers = {'Content-Type': 'application/json'};
       options.body = JSON.stringify({enabled});
     }
-    const response = await fetch('/api/v1/system/logon-startup', options);
-    const result = await response.json();
-    if (!response.ok) throw result;
+    const result = await requestAPI('/api/v1/system/logon-startup', options);
     toggle.checked = result.status === 'on';
     toggle.disabled = false;
     hint.textContent = (result.binding ? '当前账号登录任务 · ' + result.binding + '。' : '当前账号未启用适用的登录任务。') + '登录 Windows 后收至托盘，MCP 继承宿主权限。';
@@ -1092,9 +1058,9 @@ function updateSecurityHint() {
   const lanOn = !!(latestStatus && latestStatus.lan_enabled);
   const hasPassword = !!(latestStatus && latestStatus.auth_token_set);
   warn.style.display = lanOn && !hasPassword ? 'block' : 'none';
-  warn.textContent = latestStatus.auth_required ? '管理员模式下，局域网访问必须设置密码。' : '⚠ 已开启局域网访问但未设置访问密码：同一网络下的任何设备都能打开并操作本控制台';
+  warn.textContent = latestStatus.elevated ? '管理员模式下，局域网访问必须设置密码。' : '⚠ 已开启局域网访问但未设置访问密码：同一网络下的任何设备都能打开并操作本控制台';
   const hint = document.getElementById('authSetHint');
-  if (hint) hint.textContent = hasPassword ? '已设置访问密码' : (latestStatus.auth_required ? '仅本机桌面可访问，浏览器需设置访问密码' : '未设置访问密码');
+  if (hint) hint.textContent = hasPassword ? '已设置访问密码' : (latestStatus.elevated ? '本机免密，开启局域网需先设置密码' : '未设置访问密码');
   const clearBtn = document.getElementById('btnClearToken');
   if (clearBtn) clearBtn.style.display = hasPassword ? '' : 'none';
 }
