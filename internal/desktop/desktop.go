@@ -24,6 +24,8 @@ type App struct {
 	taskbarCreated uint32
 	openMessage    uint32
 	openingUntil   time.Time
+	trayRetryUntil time.Time
+	trayWarned     bool
 }
 
 var activeApp atomic.Pointer[App]
@@ -50,12 +52,16 @@ func (a *App) handleWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		return 0
 	case WM_DESTROY:
 		a.finishOpening()
+		a.finishTrayRetry()
 		a.removeTrayIcon()
 		procPostQuitMessage.Call(0)
 		return 0
 	case WM_TIMER:
 		if wp == consoleOpeningTimer && (findConsoleWindow(a.cfg.Title) != 0 || !time.Now().Before(a.openingUntil)) {
 			a.finishOpening()
+		}
+		if wp == trayRetryTimer && !a.trayRetryUntil.IsZero() {
+			a.restoreTrayIcon()
 		}
 		return 0
 	case WM_TRAYICON:
@@ -75,7 +81,7 @@ func (a *App) handleWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		// Explorer 重启后原托盘图标已失效，重新注册即可。
 		if msg == a.taskbarCreated {
 			a.trayRegistered = false
-			a.addTrayIcon()
+			a.restoreTrayIcon()
 			return 0
 		}
 	}
@@ -128,25 +134,45 @@ func (a *App) addTrayIcon() bool {
 	copy(nid.SzTip[:], tip)
 	result, callErr := notifyTrayIcon(NIM_ADD, &nid)
 	if !result {
-		if a.ownsIcon {
-			log.Printf("AutoNexus tray icon registration failed with embedded icon; retrying with the Windows system icon: %v", callErr)
-			fallback, _, _ := procLoadIconW.Call(0, uintptr(IDI_APPLICATION))
-			if fallback != 0 {
-				oldIcon := a.hIcon
-				a.hIcon = fallback
-				a.ownsIcon = false
-				nid.HIcon = fallback
-				procDestroyIcon.Call(oldIcon)
-				result, callErr = notifyTrayIcon(NIM_ADD, &nid)
-			}
+		if a.trayRetryUntil.IsZero() {
+			log.Printf("托盘图标注册失败 (Shell_NotifyIconW NIM_ADD): %v", callErr)
 		}
-		if !result {
-			log.Printf("AutoNexus tray icon registration failed (Shell_NotifyIconW NIM_ADD): %v", callErr)
-			return false
-		}
+		return false
 	}
 	a.trayRegistered = true
 	return true
+}
+
+// restoreTrayIcon 在 Explorer 尚未就绪时短时重试，不替换已加载的图标。
+func (a *App) restoreTrayIcon() {
+	if a.addTrayIcon() {
+		a.finishTrayRetry()
+		a.trayWarned = false
+		return
+	}
+	if a.trayRetryUntil.IsZero() {
+		a.trayRetryUntil = time.Now().Add(12 * time.Second)
+		if ok, _, err := procSetTimer.Call(a.hwnd, trayRetryTimer, 500, 0); ok != 0 {
+			return
+		} else {
+			log.Printf("托盘重试计时器创建失败: %v", err)
+		}
+	} else if time.Now().Before(a.trayRetryUntil) {
+		return
+	}
+	a.finishTrayRetry()
+	if !a.trayWarned {
+		a.trayWarned = true
+		log.Print("托盘图标恢复失败，后台仍在运行")
+		go ShowStartupError("AutoNexus 托盘", "托盘图标恢复失败，后台仍在运行。控制台："+a.cfg.URL)
+	}
+}
+
+func (a *App) finishTrayRetry() {
+	if !a.trayRetryUntil.IsZero() {
+		procKillTimer.Call(a.hwnd, trayRetryTimer)
+		a.trayRetryUntil = time.Time{}
+	}
 }
 
 // ShowBalloon 在任务栏托盘弹出 Windows 系统提示气泡
@@ -257,6 +283,7 @@ func Run(ctx context.Context, cfg Config) error {
 		app.hIcon, _, _ = procLoadIconW.Call(0, IDI_APPLICATION)
 	}
 	defer func() {
+		app.finishTrayRetry()
 		app.removeTrayIcon()
 		if app.ownsIcon {
 			procDestroyIcon.Call(app.hIcon)
@@ -277,9 +304,7 @@ func Run(ctx context.Context, cfg Config) error {
 	defer activeApp.Store(nil)
 	// 服务退出时通过消息通知窗口线程清理托盘并结束消息循环。
 	go func() { <-ctx.Done(); TerminateActiveApp() }()
-	if !app.addTrayIcon() {
-		go ShowStartupError("AutoNexus 托盘", "托盘图标添加失败，后台仍在运行。控制台："+cfg.URL)
-	}
+	app.restoreTrayIcon()
 	if !cfg.StartInTray {
 		app.openConsole()
 	}

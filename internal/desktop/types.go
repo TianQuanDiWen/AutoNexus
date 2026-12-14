@@ -79,6 +79,7 @@ const (
 	MSGFLT_ALLOW    = 1
 
 	consoleOpeningTimer = 1
+	trayRetryTimer      = 2
 
 	ID_MENU_SHOW     = 2001
 	ID_MENU_COPY_LAN = 2002

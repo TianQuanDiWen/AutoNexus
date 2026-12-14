@@ -2,8 +2,5 @@
 
 package engine
 
-// PreventSleep 非 Windows 平台空实现
-func PreventSleep() {}
-
-// AllowSleep 非 Windows 平台空实现
-func AllowSleep() {}
+// holdAwake 非 Windows 平台不持有系统防休眠请求。
+func holdAwake() func() { return func() {} }

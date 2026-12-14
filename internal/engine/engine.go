@@ -311,8 +311,6 @@ func (e *Engine) startQueueLocked(mode queueMode) {
 	e.lastResults = make([]*executor.TaskResult, 0)
 	e.mu.Unlock()
 
-	PreventSleep()
-
 	if mode == queueForced {
 		e.broadcaster.EmitSystemLog("SCHEDULER", "================ 调度队列已启动 (强制全跑模式) ================")
 	} else {
@@ -368,11 +366,11 @@ func (e *Engine) RunSingleTask(taskID string) error {
 	e.lastResults = make([]*executor.TaskResult, 0)
 	e.mu.Unlock()
 
-	PreventSleep()
 	e.broadcaster.EmitSystemLog("SCHEDULER", fmt.Sprintf(">>> 独立执行单个任务: %s", targetTask.Name))
 
 	go func() {
 		defer e.finishRun("================ 单项任务执行完毕，回到待命状态 ================")
+		defer holdAwake()()
 
 		e.executeOneTask(ctx, targetTask, 0, 1)
 	}()
@@ -380,9 +378,8 @@ func (e *Engine) RunSingleTask(taskID string) error {
 	return nil
 }
 
-// finishRun 清理队列或单项任务的调度状态并解除休眠抑制。
+// finishRun 清理队列或单项任务的调度状态。
 func (e *Engine) finishRun(doneLog string) {
-	AllowSleep()
 	e.mu.Lock()
 	e.state = StateIdle
 	e.currentTaskID = ""
@@ -432,6 +429,7 @@ func planQueueTask(mode queueMode, task *config.TaskConfig, now time.Time) (comp
 // runQueueLoop 串行执行队列循环
 func (e *Engine) runQueueLoop(ctx context.Context, mode queueMode) {
 	defer e.finishRun("================ 队列全部完成，系统已就绪 ================")
+	defer holdAwake()()
 
 	cfg := e.configMgr.Get()
 	total := len(cfg.Tasks)

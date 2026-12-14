@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"slices"
 
 	"autonexus/internal/config"
@@ -40,14 +39,10 @@ func (e *Engine) RunTransient(task *config.TaskConfig, onDone func(*executor.Tas
 		defer e.transientWg.Done()
 		defer cancel()
 
-		// Windows 休眠抑制绑定到调用线程，每个临时任务独立获取和释放。
-		if runtime.GOOS == "windows" {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			PreventSleep()
-			defer AllowSleep()
-		}
-		res := e.runner.Run(ctx, &transient)
+		res := func() *executor.TaskResult {
+			defer holdAwake()()
+			return e.runner.Run(ctx, &transient)
+		}()
 		if onDone != nil {
 			onDone(res)
 		}

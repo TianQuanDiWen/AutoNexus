@@ -1275,7 +1275,7 @@ async function loadMAAConfig(taskID, configID = '') {
     updateMAABindingWarning(data);
 
     if (!data.is_maa) {
-      container.innerHTML = '<div style="color:#f87171; padding:30px; text-align:center;">未检测到 MAA 框架 interface.json 声明文件</div>';
+      container.innerHTML = '<div style="color:var(--pill-err-text); padding:30px; text-align:center;">未检测到 MAA 框架 interface.json 声明文件</div>';
       return;
     }
 
@@ -1312,7 +1312,7 @@ async function loadMAAConfig(taskID, configID = '') {
   } catch (e) {
     if (version !== maaLoadVersion) return;
     updateMAABindingWarning(null);
-    container.innerHTML = `<div style="color:#f87171; padding:30px; text-align:center;">加载失败: ${escapeHtml(e.message || String(e))}</div>`;
+    container.innerHTML = `<div style="color:var(--pill-err-text); padding:30px; text-align:center;">加载失败: ${escapeHtml(e.message || String(e))}</div>`;
     if (btnSave) {
       btnSave.disabled = true;
       btnSave.textContent = '加载失败';
@@ -1346,8 +1346,8 @@ function renderMAATasks(tasks) {
     const item = document.createElement('div');
     item.id = `maa_task_item_${idx}`;
     item.dataset.entryId = t.entry_id || '';
-    item.style.background = '#0f172a';
-    item.style.border = '1px solid #334155';
+    item.style.background = 'var(--card-bg)';
+    item.style.border = '1px solid var(--card-border)';
     item.style.borderRadius = '8px';
     item.style.padding = '10px 14px';
     item.style.display = 'flex';
@@ -1367,10 +1367,10 @@ function renderMAATasks(tasks) {
       <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
         <div style="flex:1;">
           <div style="display:flex; align-items:center; gap:8px;">
-            <span style="font-weight:700; color:#f1f5f9; font-size:0.95rem;" title="${safeLabel}">${safeLabel}</span>
-            <span style="font-size:0.75rem; color:#64748b; font-family:monospace;">(${safeName})</span>
+            <span style="font-weight:700; color:var(--text); font-size:0.95rem;" title="${safeLabel}">${safeLabel}</span>
+            <span style="font-size:0.75rem; color:var(--text-muted); font-family:monospace;">(${safeName})</span>
           </div>
-          <div style="font-size:0.8rem; color:#94a3b8; margin-top:4px; line-height:1.4;">${safeDesc}</div>
+          <div style="font-size:0.8rem; color:var(--text-muted); margin-top:4px; line-height:1.4;">${safeDesc}</div>
         </div>
         <div style="display:flex; align-items:center; gap:6px;">
           ${entryActions}
@@ -1384,7 +1384,7 @@ function renderMAATasks(tasks) {
 
     // 渲染子选项 (Sub-options: switch, select, input)
     if (t.sub_options && t.sub_options.length > 0) {
-      html += `<div style="margin-top:6px; background:#070d19; border:1px solid #1e293b; border-radius:6px; padding:6px 12px; display:flex; flex-direction:column; gap:6px;">`;
+      html += `<div style="margin-top:6px; background:var(--surface-3); border:1px solid var(--card-border); border-radius:6px; padding:6px 12px; display:flex; flex-direction:column; gap:6px;">`;
       t.sub_options.forEach((sub, sIdx) => {
         const subLabel = escapeHtml(sub.label || sub.name);
         const subDesc = escapeHtml(sub.description || '');
@@ -1392,11 +1392,11 @@ function renderMAATasks(tasks) {
         let controlHtml = '';
         if (sub.type === 'select') {
           const cases = sub.cases || [];
-          controlHtml = `<select id="sel_maa_sub_${idx}_${sIdx}" style="background:#1e293b; color:#f1f5f9; border:1px solid #334155; border-radius:4px; padding:3px 8px; font-size:0.8rem; max-width:200px; outline:none;">` +
+          controlHtml = `<select id="sel_maa_sub_${idx}_${sIdx}" style="background:var(--input-bg); color:var(--text); border:1px solid var(--input-border); border-radius:4px; padding:3px 8px; font-size:0.8rem; max-width:200px; outline:none;">` +
             cases.map(c => `<option value="${escapeHtml(c.name)}" ${c.name === String(sub.value) ? 'selected' : ''}>${escapeHtml(c.label || c.name)}</option>`).join('') +
             `</select>`;
         } else if (sub.type === 'input') {
-          controlHtml = `<input type="text" id="ipt_maa_sub_${idx}_${sIdx}" value="${escapeHtml(sub.value || '')}" placeholder="请输入..." style="background:#1e293b; color:#f1f5f9; border:1px solid #334155; border-radius:4px; padding:3px 8px; font-size:0.8rem; max-width:200px; outline:none;">`;
+          controlHtml = `<input type="text" id="ipt_maa_sub_${idx}_${sIdx}" value="${escapeHtml(sub.value || '')}" placeholder="请输入..." style="background:var(--input-bg); color:var(--text); border:1px solid var(--input-border); border-radius:4px; padding:3px 8px; font-size:0.8rem; max-width:200px; outline:none;">`;
         } else {
           controlHtml = `
             <label class="switch" style="transform: scale(0.85); transform-origin: right center;">
@@ -1406,10 +1406,10 @@ function renderMAATasks(tasks) {
           `;
         }
         html += `
-          <div id="maa_sub_row_${idx}_${sIdx}"${sub.depends_on ? ` data-depends-on="${escapeHtml(sub.depends_on)}"` : ''} style="display:${visible ? 'flex' : 'none'}; justify-content:space-between; align-items:center; gap:10px; padding:4px 0; border-bottom:${sIdx === t.sub_options.length - 1 ? 'none' : '1px solid rgba(255,255,255,0.04)'};">
+          <div id="maa_sub_row_${idx}_${sIdx}"${sub.depends_on ? ` data-depends-on="${escapeHtml(sub.depends_on)}"` : ''} style="display:${visible ? 'flex' : 'none'}; justify-content:space-between; align-items:center; gap:10px; padding:4px 0; border-bottom:${sIdx === t.sub_options.length - 1 ? 'none' : '1px solid var(--card-border)'};">
             <div style="flex:1;">
-              <span style="font-size:0.82rem; color:#e2e8f0; font-weight:600;">${subLabel}</span>
-              ${subDesc ? `<div style="font-size:0.74rem; color:#64748b; margin-top:2px;">${subDesc}</div>` : ''}
+              <span style="font-size:0.82rem; color:var(--text); font-weight:600;">${subLabel}</span>
+              ${subDesc ? `<div style="font-size:0.74rem; color:var(--text-muted); margin-top:2px;">${subDesc}</div>` : ''}
             </div>
             <div>
               ${controlHtml}
@@ -1441,7 +1441,7 @@ function renderMAATasks(tasks) {
 
 // ---- MAA 条目级与依赖选项辅助 ----
 
-// binding_stale=true 时在预设选择区域显示红字警告（内联样式对齐设置页 #authWarnLine 的写法）
+// binding_stale=true 时在预设选择区域显示红字警告
 const MAA_BINDING_WARN_TEXT = '⚠ 绑定的预设已失效（MXU 配置可能被重建，ID 已变更），请重新选择并保存';
 function updateMAABindingWarning(data) {
   const warn = document.getElementById('maaBindingWarn');

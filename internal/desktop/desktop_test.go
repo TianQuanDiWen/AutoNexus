@@ -39,14 +39,17 @@ func TestTrayRegistrationRecovery(t *testing.T) {
 		if operation != NIM_ADD || data.HWnd != 1 || data.HIcon != 1 || data.UID != 1 {
 			t.Fatalf("unexpected tray registration")
 		}
-		return true, nil
+		return calls != 1, nil
 	}
-	app := &App{hwnd: 1, hIcon: 1, taskbarCreated: 0xc001}
-	if !app.addTrayIcon() || !app.addTrayIcon() || calls != 1 {
-		t.Fatal("initial registration must be idempotent")
+	app := &App{hwnd: 1, hIcon: 1, ownsIcon: true, taskbarCreated: 0xc001}
+	if app.addTrayIcon() || calls != 1 || app.hIcon != 1 || !app.ownsIcon {
+		t.Fatal("registration failure must retain the loaded icon")
+	}
+	if !app.addTrayIcon() || !app.addTrayIcon() || calls != 2 {
+		t.Fatal("successful registration must be idempotent")
 	}
 	app.handleWndProc(1, app.taskbarCreated, 0, 0)
-	if !app.trayRegistered || calls != 2 {
+	if !app.trayRegistered || calls != 3 {
 		t.Fatal("Explorer restart must recreate tray")
 	}
 }

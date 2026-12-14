@@ -588,7 +588,7 @@
         <div style="display:flex; align-items:center; gap:8px;">
           <span>🎮</span>
           <span id="maaModalTitle" style="font-weight:700;">MAA 自动化任务配置</span>
-          <span id="maaModalBadge" style="color:#f472b6; background:rgba(244,114,182,0.15); border:1px solid rgba(244,114,182,0.3); padding:1px 8px; border-radius:4px; font-size:0.75rem; font-weight:700;"></span>
+          <span id="maaModalBadge" style="color:var(--selected-text); background:var(--selected-bg); border:1px solid var(--selected-border); padding:1px 8px; border-radius:4px; font-size:0.75rem; font-weight:700;"></span>
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
           <button class="btn btn-secondary btn-sm" onclick="maaToggleAll(true)">✅ 全选</button>
@@ -597,15 +597,15 @@
         </div>
       </div>
 
-      <div id="maaModalSubTitle" style="font-size:0.8rem; color:var(--text-muted); margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid rgba(255,255,255,0.08);">
+      <div id="maaModalSubTitle" style="font-size:0.8rem; color:var(--text-muted); margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid var(--card-border);">
         <!-- 项目版本与配置文件路径 -->
       </div>
 
       <!-- MAA 配置预设选择栏 -->
-      <div id="maaProfileBar" style="display:none; align-items:center; justify-content:space-between; background:rgba(15,23,42,0.85); border:1px solid #334155; border-radius:8px; padding:8px 12px; margin-bottom:12px; flex-wrap:wrap; gap:8px;">
+      <div id="maaProfileBar" style="display:none; align-items:center; justify-content:space-between; background:var(--surface-3); border:1px solid var(--card-border); border-radius:8px; padding:8px 12px; margin-bottom:12px; flex-wrap:wrap; gap:8px;">
         <div style="display:flex; align-items:center; gap:8px;">
-          <span style="font-size:0.82rem; font-weight:700; color:#cbd5e1;">🎯 执行配置预设:</span>
-          <select id="maaProfileSelect" onchange="onMAAProfileChange(this.value)" style="background:#1e293b; color:#38bdf8; border:1px solid #475569; border-radius:6px; padding:4px 10px; font-size:0.82rem; font-weight:600; outline:none; cursor:pointer;">
+          <span style="font-size:0.82rem; font-weight:700; color:var(--text);">🎯 执行配置预设:</span>
+          <select id="maaProfileSelect" onchange="onMAAProfileChange(this.value)" style="background:var(--input-bg); color:var(--accent); border:1px solid var(--input-border); border-radius:6px; padding:4px 10px; font-size:0.82rem; font-weight:600; outline:none; cursor:pointer;">
             <!-- 动态生成各个预设 -->
           </select>
         </div>
@@ -614,8 +614,8 @@
         </div>
       </div>
 
-      <!-- 绑定预设失效警告（binding_stale，样式对齐设置页 #authWarnLine 的红字内联写法） -->
-      <div id="maaBindingWarn" style="display:none; margin:0 0 12px; color:#f87171; font-size:12.5px; line-height:1.6;"></div>
+      <!-- 绑定预设失效警告（binding_stale） -->
+      <div id="maaBindingWarn" style="display:none; margin:0 0 12px; color:var(--pill-err-text); font-size:12.5px; line-height:1.6;"></div>
 
       <!-- 子任务项渲染列表 -->
       <div id="maaTaskListContainer" style="flex:1; max-height:460px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding-right:4px;">
