@@ -31,7 +31,6 @@ func (s *Service) registerReadOnlyTools(srv *mcp.Server) {
 		OS              string                `json:"os"`
 		Arch            string                `json:"arch"`
 		PermissionLevel string                `json:"permission_level"`
-		LocalOnly       bool                  `json:"local_only"`
 		Directories     []config.MCPDirPolicy `json:"directories"`
 		AllowedTaskIDs  []string              `json:"allowed_task_ids,omitempty"`
 	}
@@ -45,7 +44,6 @@ func (s *Service) registerReadOnlyTools(srv *mcp.Server) {
 				OS:              runtime.GOOS,
 				Arch:            runtime.GOARCH,
 				PermissionLevel: cfg.PermissionLevel,
-				LocalOnly:       cfg.AccessScope == config.MCPAccessLocal,
 				Directories:     cfg.Directories,
 				AllowedTaskIDs:  cfg.AllowedTaskIDs,
 			}, nil

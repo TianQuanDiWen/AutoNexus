@@ -3,6 +3,7 @@
 package desktop
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -69,6 +70,15 @@ func TestLogonPathRiskDoesNotModifyFile(t *testing.T) {
 
 func TestLogonRunResult(t *testing.T) {
 	failure := errors.New("timeout")
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfg, []byte(`{"port":18082}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingPort, _ := json.Marshal(map[string]string{"Config": cfg})
+	binding := func(port int) string {
+		raw, _ := json.Marshal(logonBinding{Config: cfg, Port: port})
+		return "run-requested\n" + string(raw)
+	}
 	for _, tc := range []struct {
 		output    string
 		err       error
@@ -80,7 +90,13 @@ func TestLogonRunResult(t *testing.T) {
 		{"access denied", failure, 0, false, true},
 		{"run-requested", failure, 0, true, true},
 		{"warning\r\nrun-requested\r\nerror", failure, 0, true, true},
-		{"run-requested\r\n{\"Port\":18081}", nil, 18081, true, false},
+		{binding(18081), nil, 18081, true, false},
+		{binding(18081), failure, 18081, true, true},
+		{binding(0), nil, 18082, true, false},
+		{binding(0), failure, 18082, true, true},
+		{binding(65536), nil, 0, true, true},
+		{"run-requested\n" + string(missingPort), nil, 0, true, true},
+		{"run-requested\n{\"Port\":18081}", failure, 0, true, true},
 		{"run-requested\ninvalid", nil, 0, true, true},
 	} {
 		port, attempted, err := logonRunResult(tc.output, tc.err)

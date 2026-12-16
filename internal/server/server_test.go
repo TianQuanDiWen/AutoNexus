@@ -19,6 +19,7 @@ import (
 	"autonexus/internal/engine"
 	"autonexus/internal/executor"
 	"autonexus/internal/mcpserver"
+	"autonexus/internal/testutil"
 )
 
 func setupTestServer(t *testing.T) (*Server, *config.Manager, *engine.Engine) {
@@ -39,7 +40,7 @@ func setupTestServer(t *testing.T) (*Server, *config.Manager, *engine.Engine) {
 	eng := engine.NewEngine(cfgMgr, runner, broadcaster)
 	srv := NewServer(cfgMgr, eng, broadcaster, cfgMgr.Get().Port)
 	audit := mcpserver.NewAuditLogger(filepath.Join(tempDir, "logs", "mcp-audit.jsonl"))
-	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, audit))
+	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, audit, cfgMgr.Get().Port))
 	t.Cleanup(func() {
 		eng.Close()
 	})
@@ -1292,10 +1293,11 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 通过本机控制台接口开启 MCP，默认允许局域网接入。
+	// 通过本机控制台接口开启 MCP 并配置可信 HTTPS 域名。
 	cfgBody, _ := json.Marshal(map[string]any{
 		"enabled":          true,
 		"permission_level": "L1",
+		"public_url":       "https://mcp.example.invalid:18080",
 		"directories":      []map[string]string{{"path": t.TempDir(), "mode": "ro"}},
 	})
 	recCfg := httptest.NewRecorder()
@@ -1309,13 +1311,29 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 	var cfgResp struct {
 		GeneratedToken string `json:"generated_token"`
 		TokenSet       bool   `json:"token_set"`
-		AccessScope    string `json:"access_scope"`
+		PublicURL      string `json:"public_url"`
 	}
 	_ = json.Unmarshal(recCfg.Body.Bytes(), &cfgResp)
-	if !cfgResp.TokenSet || cfgResp.GeneratedToken == "" || cfgResp.AccessScope != config.MCPAccessLAN {
-		t.Fatalf("expected a new token and default LAN access, got %+v", cfgResp)
+	if !cfgResp.TokenSet || cfgResp.GeneratedToken == "" || cfgResp.PublicURL != "https://mcp.example.invalid:18080" {
+		t.Fatalf("expected authorization password and service address, got %+v", cfgResp)
 	}
-	mcpTok := cfgResp.GeneratedToken
+	password := cfgResp.GeneratedToken
+	issuer := "https://mcp.example.invalid:18080"
+	_, tokens := testutil.Authorize(t, srv.Handler(), issuer, password)
+	mcpTok := tokens.Access
+	recSecrets := httptest.NewRecorder()
+	reqSecrets := httptest.NewRequest("GET", "/api/v1/mcp/config", nil)
+	reqSecrets.RemoteAddr = "127.0.0.1:50000"
+	reqSecrets.Host = "127.0.0.1:18080"
+	srv.Handler().ServeHTTP(recSecrets, reqSecrets)
+	if recSecrets.Code != 200 {
+		t.Fatalf("local config view HTTP %d", recSecrets.Code)
+	}
+	for _, secret := range []string{"oauth_signing_key", "oauth_sessions", "token_hash", password, tokens.Access, tokens.Refresh} {
+		if strings.Contains(recSecrets.Body.String(), secret) {
+			t.Fatal("MCP config view leaked sensitive data")
+		}
+	}
 
 	// 1. 正确局域网密码也不能从外部访问 MCP 管理接口。
 	recCrossAPI := httptest.NewRecorder()
@@ -1330,9 +1348,9 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 	// 2. MCP 的局域网访问独立于控制台的局域网开关。
 	rpcBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	recRemoteMCP := httptest.NewRecorder()
-	reqRemoteMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), mcpTok)
+	reqRemoteMCP := authedRequest("POST", issuer+"/mcp", bytes.NewReader(rpcBody), mcpTok)
 	reqRemoteMCP.RemoteAddr = "192.168.3.20:50000"
-	reqRemoteMCP.Host = "192.168.3.9:18080"
+	reqRemoteMCP.Host = "mcp.example.invalid:18080"
 	reqRemoteMCP.Header.Set("Content-Type", "application/json")
 	reqRemoteMCP.Header.Set("Accept", "application/json, text/event-stream")
 	srv.Handler().ServeHTTP(recRemoteMCP, reqRemoteMCP)
@@ -1345,9 +1363,9 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	recLoopbackMCP := httptest.NewRecorder()
-	reqLoopbackMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), mcpTok)
+	reqLoopbackMCP := authedRequest("POST", issuer+"/mcp", bytes.NewReader(rpcBody), mcpTok)
 	reqLoopbackMCP.RemoteAddr = "127.0.0.1:50000"
-	reqLoopbackMCP.Host = "127.0.0.1:18080"
+	reqLoopbackMCP.Host = "mcp.example.invalid:18080"
 	reqLoopbackMCP.Header.Set("Content-Type", "application/json")
 	reqLoopbackMCP.Header.Set("Accept", "application/json, text/event-stream")
 	srv.Handler().ServeHTTP(recLoopbackMCP, reqLoopbackMCP)
@@ -1356,11 +1374,11 @@ func TestServerMCPRouteAndTokenIsolation(t *testing.T) {
 	}
 
 	// 4. 回环缺少 MCP Token 或仅有局域网密码仍拒绝。
-	for _, consoleCred := range []string{"", "console-pass-1"} {
+	for _, consoleCred := range []string{"", "console-pass-1", password, tokens.Refresh} {
 		recCrossMCP := httptest.NewRecorder()
-		reqCrossMCP := authedRequest("POST", "/mcp", bytes.NewReader(rpcBody), consoleCred)
+		reqCrossMCP := authedRequest("POST", issuer+"/mcp", bytes.NewReader(rpcBody), consoleCred)
 		reqCrossMCP.RemoteAddr = "127.0.0.1:50000"
-		reqCrossMCP.Host = "127.0.0.1:18080"
+		reqCrossMCP.Host = "mcp.example.invalid:18080"
 		reqCrossMCP.Header.Set("Content-Type", "application/json")
 		srv.Handler().ServeHTTP(recCrossMCP, reqCrossMCP)
 		if recCrossMCP.Code != http.StatusUnauthorized {

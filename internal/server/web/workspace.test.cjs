@@ -578,7 +578,7 @@ test('updateAuthToken skips localStorage plaintext cache for local access and ca
 
 test('MCP token copying, directory policy draft, and audit rendering', async () => {
   const elems = new Map();
-  const copied = [];
+  const copied = [], writes = [];
   const makeNode = (tag = 'div') => ({
     tag, className: '', style: {}, dataset: {}, textContent: '', children: [],
     append(...kids) { this.children.push(...kids); },
@@ -586,7 +586,11 @@ test('MCP token copying, directory policy draft, and audit rendering', async () 
     replaceChildren(...kids) { this.children = [...kids]; },
     setAttribute(k, v) { this[k] = v; },
   });
-  const { context } = workspace(undefined, {
+    const { context } = workspace(async (url, options) => {
+    const data = JSON.parse(options.body);
+    writes.push([url, data]);
+    return {ok:true, json:async()=>({...data, token_set:true, effective_device:'dev-pc'})};
+  }, {
     Option: function(text, value) { return { text, value }; },
     navigator: { clipboard: { async writeText(value) { copied.push(value); } } },
     document: {
@@ -604,10 +608,14 @@ test('MCP token copying, directory policy draft, and audit rendering', async () 
 
   vm.runInContext(`latestMCPConfig = {
     enabled: true, permission_level: 'L2',
-    access_scope: 'remote',
+    public_url: 'https://*.example.invalid:8443',
     device_name: 'dev-pc', effective_device: 'dev-pc',
     token_set: true, directories: [], allowed_task_ids: []
   }; latestRevealedMCPToken = 'anx_mcp_once'; renderMCPConfig();`, context);
+  assert.equal(elems.get('inpMCPPublicURL').value,'https://*.example.invalid:8443');
+  elems.get('inpMCPPublicURL').value = ' *.example.invalid:8443 ';
+  await context.saveMCPConfig();
+  assert.deepEqual(writes,[['/api/v1/mcp/config',{enabled:true,permission_level:'L2',device_name:'dev-pc',public_url:'*.example.invalid:8443',directories:[{path:'D:\\Projects\\Go\\AutoNexus',mode:'rw'}]}]]);
   assert.equal(elems.get('mcpTokenRevealBox').style.display, 'block');
   assert.equal(elems.get('mcpTokenPlain').textContent, 'anx_mcp_once');
   assert.equal(elems.get('btnCopyMCPToken').disabled, false);

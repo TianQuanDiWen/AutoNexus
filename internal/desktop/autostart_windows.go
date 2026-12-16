@@ -280,24 +280,28 @@ func StartRegisteredLogon() (port int, attempted bool, err error) {
 func logonRunResult(output string, err error) (int, bool, error) {
 	output = strings.ReplaceAll(output, "\r\n", "\n")
 	_, payload, attempted := strings.Cut("\n"+output+"\n", "\nrun-requested\n")
-	if err != nil {
-		return 0, attempted, err
-	}
-	if output == "off" {
-		return 0, false, nil
-	}
 	if !attempted {
+		if err != nil || output == "off" {
+			return 0, false, err
+		}
 		return 0, false, errors.New("无法读取 Windows 登录任务")
 	}
-	var task logonBinding
-	if err := json.Unmarshal([]byte(payload), &task); err != nil {
-		return 0, true, err
+	var task struct {
+		Config string
+		Port   *int
 	}
-	if task.Port > 0 {
-		return task.Port, true, nil
+	if decodeErr := json.Unmarshal([]byte(payload), &task); decodeErr != nil {
+		return 0, true, errors.Join(err, decodeErr)
 	}
-	port, err := config.ReadStartupPort(task.Config)
-	return port, true, err
+	if !filepath.IsAbs(task.Config) || task.Port == nil || *task.Port < 0 || *task.Port > 65535 {
+		return 0, true, errors.Join(err, errors.New("Windows 登录任务绑定无效"))
+	}
+	// 完整绑定在 Run 后输出；保留进程错误，仅手动启动可继续确认实际服务就绪。
+	if *task.Port > 0 {
+		return *task.Port, true, err
+	}
+	port, readErr := config.ReadStartupPort(task.Config)
+	return port, true, errors.Join(err, readErr)
 }
 
 func runPowerShell(ctx context.Context, script string, env ...string) (string, error) {
@@ -407,6 +411,7 @@ if ($action -eq 'run' -or $action -eq 'status') {
         $null = $task.Run($null)
     }
     @{Config=$config; Port=$port} | ConvertTo-Json -Compress
+    if ($action -eq 'run') { exit 0 }
     return
 }
 if ($action -eq 'enable') {

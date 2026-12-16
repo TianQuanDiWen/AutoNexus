@@ -139,7 +139,7 @@ func isPublicPath(p string) bool {
 // withAuthToken 先校验同源，再区分本机回环和局域网访问；/mcp 独立处理。
 func (s *Server) withAuthToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/mcp" {
+		if r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/oauth/") || strings.HasPrefix(r.URL.Path, "/.well-known/oauth-") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -280,12 +280,15 @@ func (s *Server) setupRoutes() {
 	// MCP 控制台配置与审计 API（仅限本机回环）
 	s.mux.HandleFunc("GET /api/v1/mcp/config", s.handleGetMCPConfig)
 	s.mux.HandleFunc("POST /api/v1/mcp/config", s.handleUpdateMCPConfig)
-	s.mux.HandleFunc("POST /api/v1/mcp/token/rotate", s.handleRotateMCPToken)
-	s.mux.HandleFunc("POST /api/v1/mcp/token/revoke", s.handleRevokeMCPToken)
+	s.mux.HandleFunc("POST /api/v1/mcp/token/rotate", s.handleRotateMCPPassword)
+	s.mux.HandleFunc("POST /api/v1/mcp/token/revoke", s.handleRevokeMCPPassword)
 	s.mux.HandleFunc("GET /api/v1/mcp/audit", s.handleGetMCPAudit)
 
 	// 标准 MCP Streamable HTTP 入口（由 mcpSvc.Handler 独立做网段与 MCP Token 鉴权）
 	s.mux.HandleFunc("/mcp", s.handleMCP)
+	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/oauth/register", "/oauth/authorize", "/oauth/token"} {
+		s.mux.HandleFunc(path, s.handleMCP)
+	}
 
 	// WebSocket 日志流
 	s.mux.HandleFunc("GET /ws/logs", s.handleWSLogs)
@@ -307,10 +310,12 @@ func (s *Server) setupRoutes() {
 		_, _ = w.Write([]byte(html))
 	})
 	s.mux.HandleFunc("GET /assets/redesign.css", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		_, _ = w.Write(redesignCSS)
 	})
 	s.mux.HandleFunc("GET /assets/workspace.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		_, _ = w.Write(workspaceJS)
 	})
@@ -1033,9 +1038,8 @@ func (s *Server) handleBrowseFS(w http.ResponseWriter, r *http.Request) {
 }
 
 type mcpConfigView struct {
+	PublicURL       string                `json:"public_url"`
 	Enabled         bool                  `json:"enabled"`
-	LocalOnly       bool                  `json:"local_only"`
-	AccessScope     string                `json:"access_scope"`
 	DeviceName      string                `json:"device_name"`
 	EffectiveDevice string                `json:"effective_device"`
 	PermissionLevel string                `json:"permission_level"`
@@ -1047,9 +1051,8 @@ type mcpConfigView struct {
 
 func toMCPConfigView(cfg config.MCPConfig, generated string) mcpConfigView {
 	return mcpConfigView{
+		PublicURL:       cfg.PublicURL,
 		Enabled:         cfg.Enabled,
-		LocalOnly:       cfg.AccessScope == config.MCPAccessLocal,
-		AccessScope:     cfg.AccessScope,
 		DeviceName:      cfg.DeviceName,
 		EffectiveDevice: mcpserver.EffectiveDeviceName(cfg),
 		PermissionLevel: cfg.PermissionLevel,
@@ -1069,10 +1072,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetMCPConfig(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, ""))
 }
 
 func (s *Server) handleUpdateMCPConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var in config.MCPUpdateInput
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		s.writeError(w, http.StatusBadRequest, "解析请求参数失败")
@@ -1086,8 +1091,9 @@ func (s *Server) handleUpdateMCPConfig(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, generated))
 }
 
-func (s *Server) handleRotateMCPToken(w http.ResponseWriter, _ *http.Request) {
-	plain, err := s.configMgr.RotateMCPToken()
+func (s *Server) handleRotateMCPPassword(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	plain, err := s.configMgr.RotateMCPPassword()
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1095,8 +1101,8 @@ func (s *Server) handleRotateMCPToken(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, toMCPConfigView(s.configMgr.Get().MCP, plain))
 }
 
-func (s *Server) handleRevokeMCPToken(w http.ResponseWriter, _ *http.Request) {
-	if err := s.configMgr.RevokeMCPToken(); err != nil {
+func (s *Server) handleRevokeMCPPassword(w http.ResponseWriter, _ *http.Request) {
+	if err := s.configMgr.RevokeMCPPassword(); err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

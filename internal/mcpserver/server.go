@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +16,7 @@ import (
 	"autonexus/internal/config"
 	"autonexus/internal/engine"
 	"autonexus/internal/executor"
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -50,6 +50,8 @@ type Service struct {
 	broadcaster         *executor.Broadcaster
 	audit               *AuditLogger
 	httpHandler         http.Handler
+	localIssuer         string
+	oauth               oauthState
 	protectedRead       []string
 	protectedWrite      []string
 	transientMu         sync.Mutex
@@ -58,7 +60,7 @@ type Service struct {
 }
 
 // NewService 创建 MCP 服务实例。
-func NewService(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcaster, audit *AuditLogger) *Service {
+func NewService(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcaster, audit *AuditLogger, port int) *Service {
 	if audit == nil {
 		audit = NewAuditLogger("")
 	}
@@ -66,8 +68,8 @@ func NewService(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcas
 	var protectedRead, protectedWrite []string
 	if cfgPath := strings.TrimSpace(cfgMgr.FilePath()); cfgPath != "" {
 		if abs, err := filepath.Abs(cfgPath); err == nil {
-			protectedRead = append(protectedRead, abs)
-			protectedWrite = append(protectedWrite, abs)
+			protectedRead = append(protectedRead, abs, abs+".oauth-new")
+			protectedWrite = append(protectedWrite, abs, abs+".oauth-new")
 		}
 	}
 	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
@@ -82,6 +84,10 @@ func NewService(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcas
 		}
 	}
 
+	localIssuer := "http://127.0.0.1"
+	if port != 80 {
+		localIssuer += ":" + fmt.Sprint(port)
+	}
 	s := &Service{
 		cfgMgr:              cfgMgr,
 		engine:              eng,
@@ -90,12 +96,14 @@ func NewService(cfgMgr *config.Manager, eng *engine.Engine, b *executor.Broadcas
 		protectedRead:       protectedRead,
 		protectedWrite:      protectedWrite,
 		maxTransientHistory: defaultMaxTransientHistory,
+		localIssuer:         localIssuer,
+		oauth:               oauthState{codes: make(map[string]authorizationCode)},
 	}
 	s.httpHandler = mcp.NewStreamableHTTPHandler(s.serverForRequest, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,
 		PropagateRequestCancellation: true,
-		DisableLocalhostProtection:   true, // Handler enforces the configured access scope and validates Origin.
+		DisableLocalhostProtection:   true, // Handler validates the concrete service origin.
 	})
 	return s
 }
@@ -140,51 +148,40 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 
-		if origins := r.Header.Values("Origin"); len(origins) > 0 {
-			u, err := url.Parse(origins[0])
-			if len(origins) != 1 || err != nil || !matchesMCPOrigin(u, r.Host) {
-				s.recordAuthFailure(r, cfg, "跨站请求被拒绝")
-				writeMCPError(w, http.StatusForbidden, "跨站请求被拒绝")
-				return
-			}
-		}
-
-		if !allowsMCPAccess(r, cfg.AccessScope) {
-			s.recordAuthFailure(r, cfg, "请求超出 MCP 访问范围")
-			writeMCPError(w, http.StatusForbidden, "请求超出 MCP 访问范围")
+		issuer := s.oauthIssuer(r, cfg)
+		if issuer == "" {
+			s.recordAuthFailure(r, cfg, "请求不符合 MCP 服务地址或传输规则")
+			writeMCPError(w, http.StatusForbidden, "请求不符合 MCP 服务地址或传输规则")
 			return
 		}
-
-		token := bearerToken(r)
-		if !config.VerifyMCPToken(cfg.TokenHash, token) {
-			s.recordAuthFailure(r, cfg, "MCP 访问令牌缺失或无效")
-			w.Header().Set("WWW-Authenticate", `Bearer realm="autonexus-mcp"`)
-			writeMCPError(w, http.StatusUnauthorized, "MCP 访问令牌无效或缺失")
+		if r.URL.Path != "/mcp" {
+			s.serveOAuth(w, r, cfg, issuer)
 			return
 		}
-
-		meta := requestMeta{
-			DeviceName: EffectiveDeviceName(cfg),
-			RemoteAddr: r.RemoteAddr,
-			Config:     cfg,
+		if origins := r.Header.Values("Origin"); len(origins) > 0 && (len(origins) != 1 || origins[0] != issuer) {
+			s.recordAuthFailure(r, cfg, "跨站请求被拒绝")
+			writeMCPError(w, http.StatusForbidden, "跨站请求被拒绝")
+			return
+		} // SDK 只读取首个 Authorization 值，拒绝重复头以消除代理解析歧义。
+		if len(r.Header.Values("Authorization")) > 1 {
+			s.recordAuthFailure(r, cfg, "OAuth Authorization 请求头重复")
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", issuer+resourceMetadataPath+"/mcp", oauthScope))
+			oauthError(w, http.StatusUnauthorized, "invalid_token")
+			return
 		}
-		ctx := context.WithValue(r.Context(), metaContextKey{}, meta)
-		s.httpHandler.ServeHTTP(w, r.WithContext(ctx))
+		authenticated := false
+		auth.RequireBearerToken(func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+			return s.verifyAccess(cfg, issuer, token)
+		}, &auth.RequireBearerTokenOptions{ResourceMetadataURL: issuer + resourceMetadataPath + "/mcp", Scopes: []string{oauthScope}})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authenticated = true
+			meta := requestMeta{DeviceName: EffectiveDeviceName(cfg), RemoteAddr: r.RemoteAddr, Config: cfg}
+			ctx := context.WithValue(r.Context(), metaContextKey{}, meta)
+			s.httpHandler.ServeHTTP(w, r.WithContext(ctx))
+		})).ServeHTTP(w, r)
+		if !authenticated {
+			s.recordAuthFailure(r, cfg, "OAuth 访问令牌缺失或无效")
+		}
 	})
-}
-
-func matchesMCPOrigin(origin *url.URL, host string) bool {
-	if origin.Hostname() == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" {
-		return false
-	}
-	switch origin.Scheme {
-	case "http":
-		return strings.EqualFold(strings.TrimSuffix(origin.Host, ":80"), strings.TrimSuffix(host, ":80"))
-	case "https":
-		return strings.EqualFold(strings.TrimSuffix(origin.Host, ":443"), strings.TrimSuffix(host, ":443"))
-	default:
-		return false
-	}
 }
 
 func (s *Service) serverForRequest(r *http.Request) *mcp.Server {
@@ -232,10 +229,12 @@ func addAuditedTool[In, Out any](
 	desc string,
 	fn func(ctx context.Context, meta requestMeta, cfg config.MCPConfig, in In, aud *AuditEntry) (Out, error),
 ) {
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        name,
-		Description: desc,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+	tool := &mcp.Tool{Name: name, Description: desc}
+	switch name {
+	case "host_info", "scheduler_status", "scheduler_get_logs", "fs_list", "fs_read", "fs_search":
+		tool.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
+	}
+	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
 		var zero Out
 		start := time.Now()
 		meta, _ := ctx.Value(metaContextKey{}).(requestMeta)
@@ -270,14 +269,6 @@ func addAuditedTool[In, Out any](
 		s.audit.Record(aud)
 		return nil, out, nil
 	})
-}
-
-func bearerToken(r *http.Request) string {
-	h := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(h) < len("Bearer ") || !strings.EqualFold(h[:7], "Bearer ") {
-		return ""
-	}
-	return strings.TrimSpace(h[7:])
 }
 
 func writeMCPError(w http.ResponseWriter, status int, msg string) {

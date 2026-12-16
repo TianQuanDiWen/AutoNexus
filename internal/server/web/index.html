@@ -392,15 +392,6 @@
             <label class="switch"><input type="checkbox" id="chkMCPEnabled" aria-label="启用 MCP 服务"><span class="slider"></span></label>
           </div>
           <div class="form-group" style="margin:0;">
-            <label class="form-label" for="selMCPAccessScope">访问范围</label>
-            <select id="selMCPAccessScope" class="form-input" aria-describedby="mcpAccessScopeHelp" onchange="renderMCPAccessScope()">
-              <option value="local">仅本机</option>
-              <option value="lan" selected>局域网访问（默认）</option>
-              <option value="remote">远程访问</option>
-            </select>
-            <small id="mcpAccessScopeHelp" class="mcp-sub">允许局域网设备及路由器反向代理访问</small>
-          </div>
-          <div class="form-group" style="margin:0;">
             <label class="form-label" for="selMCPPermissionLevel">权限等级</label>
             <select id="selMCPPermissionLevel" class="form-input">
               <option value="L0">L0 - 只读观测（查设备/调度/日志/读授权目录）</option>
@@ -414,17 +405,22 @@
             <label class="form-label" for="inpMCPDeviceName">设备标识（可选）</label>
             <input type="text" id="inpMCPDeviceName" class="form-input" placeholder="留空自动使用系统主机名">
           </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="inpMCPPublicURL">服务地址</label>
+            <input type="text" id="inpMCPPublicURL" class="form-input" placeholder="https://mcp.example.com">
+            <small class="mcp-sub">留空仅本机回环 HTTP；填写 HTTPS 域名或 *.example.com 子域规则（可省略 https://，不含 /mcp）。未指定端口不限 HTTPS 端口，指定非默认端口则仅匹配该端口。客户端使用具体地址的 /mcp。</small>
+          </div>
           <div class="mcp-section-box">
             <div class="mcp-row-between" style="border:0;padding:0;">
-              <span>MCP 访问令牌<small id="mcpTokenStatus" class="mcp-sub">尚未生成令牌</small></span>
+              <span>MCP 授权密码<small id="mcpTokenStatus" class="mcp-sub">尚未生成授权密码</small></span>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="rotateMCPToken()">生成 / 轮换</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="rotateMCPToken()">生成 / 重置</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnRevokeMCPToken" onclick="revokeMCPToken()">吊销</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btnCopyMCPToken" onclick="copyMCPToken()" disabled>复制令牌</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnCopyMCPToken" onclick="copyMCPToken()" disabled>复制密码</button>
               </div>
             </div>
             <div id="mcpTokenRevealBox" class="mcp-token-box" style="display:none;">
-              <div class="mcp-sub" style="color:var(--pill-done-text);">新令牌仅明文显示这一次，请及时复制并保存。</div>
+              <div class="mcp-sub" style="color:var(--pill-done-text);">新密码仅明文显示这一次，请保存，仅在 AutoNexus OAuth 授权页输入。</div>
               <code id="mcpTokenPlain" class="mcp-code"></code>
             </div>
           </div>

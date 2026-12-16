@@ -92,24 +92,6 @@ func isLANAddress(ip netip.Addr) bool {
 	return ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
-func allowsMCPAccess(r *http.Request, scope string) bool {
-	if scope == config.MCPAccessRemote {
-		return true
-	}
-	peer, ok := ParseClientIP(r)
-	if !ok {
-		return false
-	}
-	if peer.IsLoopback() && IsLoopbackHost(r.Host) {
-		return true
-	}
-	if scope != config.MCPAccessLAN || (!peer.IsLoopback() && !isLANAddress(peer)) {
-		return false
-	}
-	hostIP, err := netip.ParseAddr(requestHostname(r.Host))
-	return err == nil && isLANAddress(hostIP.Unmap())
-}
-
 // IsTaskAuthorized 判断给定任务 ID 是否被允许由当前 MCP 权限触发或调参。
 func IsTaskAuthorized(cfg config.MCPConfig, taskID string) bool {
 	if PermissionRank(cfg.PermissionLevel) >= 3 {

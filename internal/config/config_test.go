@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"autonexus/internal/testutil"
 )
 
 func TestReadStartupPort(t *testing.T) {
@@ -417,15 +419,8 @@ func TestUpdateSettingsRollbackOnSaveFailure(t *testing.T) {
 		t.Fatalf("seed auth token failed: %v", err)
 	}
 
-	// 令配置文件只读，模拟落盘失败
-	if err := os.Chmod(cfgPath, 0444); err != nil {
-		t.Fatalf("Chmod failed: %v", err)
-	}
-	defer func() {
-		if err := os.Chmod(cfgPath, 0644); err != nil {
-			t.Fatalf("restore chmod failed: %v", err)
-		}
-	}()
+	// 模拟实际落盘失败。
+	restore := testutil.BlockConfigSave(t, cfgPath)
 
 	// 1. 访问密码：保存失败必须报错且内存回滚
 	if err := mgr.UpdateAuthToken("new-pass-2"); err == nil {
@@ -452,9 +447,7 @@ func TestUpdateSettingsRollbackOnSaveFailure(t *testing.T) {
 	}
 
 	// 恢复可写后重试成功，且落盘内容与新值一致
-	if err := os.Chmod(cfgPath, 0644); err != nil {
-		t.Fatalf("restore writable failed: %v", err)
-	}
+	restore()
 	if err := mgr.UpdateAuthToken("new-pass-2"); err != nil {
 		t.Fatalf("retry after chmod failed: %v", err)
 	}
@@ -464,6 +457,61 @@ func TestUpdateSettingsRollbackOnSaveFailure(t *testing.T) {
 	}
 	if got := reloaded.Get().AuthToken; !IsHashedAuthToken(got) || !VerifyAuthToken(got, "new-pass-2") {
 		t.Fatalf("Expected persisted hashed token for new-pass-2, got %q", got)
+	}
+}
+
+func TestSettingsValidationAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	if err := mgr.UpdateSettings(&enabled, "sepia"); err == nil {
+		t.Fatal("invalid theme was accepted")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) || mgr.Get().LANEnabled || mgr.Get().Theme != "auto" {
+		t.Fatal("invalid settings changed memory or config file")
+	}
+	if err := mgr.UpdateSettings(&enabled, "light"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Get().LANEnabled || reloaded.Get().Theme != "light" {
+		t.Fatal("combined settings did not persist")
+	}
+	if err := mgr.UpdateSettings(nil, "dark"); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.Get().LANEnabled || mgr.Get().Theme != "dark" {
+		t.Fatal("partial update changed omitted setting")
+	}
+}
+
+func TestSettingsSaveFailureRestoresMemory(t *testing.T) {
+	mgr, err := NewManager(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Writing to a directory reliably fails on every supported platform.
+	mgr.filePath = t.TempDir()
+	enabled := true
+	if err := mgr.UpdateSettings(&enabled, "light"); err == nil {
+		t.Fatal("expected write failure")
+	}
+	if mgr.Get().LANEnabled || mgr.Get().Theme != "auto" {
+		t.Fatal("failed save left new settings active in memory")
 	}
 }
 
@@ -495,7 +543,7 @@ func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
 		t.Fatal("expected error when rw directory covers an ro subdirectory")
 	}
 
-	// 2. 开启 MCP 且尚无令牌时，自动生成令牌并持久化哈希
+	// 2. 开启 MCP 且尚无授权密码时，自动生成密码并持久化哈希
 	plain, err := mgr.UpdateMCP(MCPUpdateInput{
 		Enabled:         true,
 		DeviceName:      "workstation-1",
@@ -510,7 +558,7 @@ func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
 		t.Fatal("expected UpdateMCP to auto-generate MCP token on first enable")
 	}
 	cfg := mgr.Get().MCP
-	if !cfg.Enabled || cfg.PermissionLevel != "L3" || !VerifyMCPToken(cfg.TokenHash, plain) ||
+	if !cfg.Enabled || cfg.PermissionLevel != "L3" || !VerifyMCPPassword(cfg.TokenHash, plain) ||
 		!slices.Equal(cfg.AllowedTaskIDs, []string{"t1", "t2"}) {
 		t.Fatalf("unexpected saved MCP config: %+v", cfg)
 	}
@@ -524,7 +572,7 @@ func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
 	if err != nil || secondPlain != "" {
 		t.Fatalf("expected UpdateMCP to preserve existing token, got plain=%q err=%v", secondPlain, err)
 	}
-	if !VerifyMCPToken(mgr.Get().MCP.TokenHash, plain) {
+	if !VerifyMCPPassword(mgr.Get().MCP.TokenHash, plain) {
 		t.Fatal("existing MCP token should remain valid after config update")
 	}
 	if ids := mgr.GetMCP().AllowedTaskIDs; !slices.Equal(ids, []string{"t1", "t2"}) {
@@ -532,22 +580,22 @@ func TestUpdateMCPLifecycleValidationAndRollback(t *testing.T) {
 	}
 
 	// 4. 轮换与吊销令牌
-	rotated, err := mgr.RotateMCPToken()
+	rotated, err := mgr.RotateMCPPassword()
 	if err != nil || rotated == "" || rotated == plain {
-		t.Fatalf("RotateMCPToken failed: rotated=%q err=%v", rotated, err)
+		t.Fatalf("RotateMCPPassword failed: rotated=%q err=%v", rotated, err)
 	}
-	if VerifyMCPToken(mgr.Get().MCP.TokenHash, plain) || !VerifyMCPToken(mgr.Get().MCP.TokenHash, rotated) {
+	if VerifyMCPPassword(mgr.Get().MCP.TokenHash, plain) || !VerifyMCPPassword(mgr.Get().MCP.TokenHash, rotated) {
 		t.Fatal("expected rotated token to invalidate old token")
 	}
-	if err := mgr.RevokeMCPToken(); err != nil {
-		t.Fatalf("RevokeMCPToken failed: %v", err)
+	if err := mgr.RevokeMCPPassword(); err != nil {
+		t.Fatalf("RevokeMCPPassword failed: %v", err)
 	}
 	if cur := mgr.Get().MCP; cur.Enabled || cur.TokenHash != "" {
-		t.Fatalf("expected RevokeMCPToken to disable MCP and clear TokenHash, got %+v", cur)
+		t.Fatalf("expected RevokeMCPPassword to disable MCP and clear TokenHash, got %+v", cur)
 	}
 }
 
-func TestMCPAccessScopePersistence(t *testing.T) {
+func TestMCPPublicURLPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{"mcp":{"enabled":false,"remote_url":"https://mcp.example.com/mcp"}}`), 0600); err != nil {
 		t.Fatal(err)
@@ -556,34 +604,31 @@ func TestMCPAccessScopePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := mgr.Get().MCP.AccessScope; got != MCPAccessLAN {
-		t.Fatalf("legacy config defaults to %q, want %q", got, MCPAccessLAN)
+	if mgr.GetMCP().PublicURL != "" {
+		t.Fatal("default must be local")
 	}
-	if _, err := mgr.UpdateMCP(MCPUpdateInput{AccessScope: "public"}); err == nil {
-		t.Fatal("expected invalid access scope to be rejected")
-	}
-	if _, err := mgr.UpdateMCP(MCPUpdateInput{AccessScope: MCPAccessRemote}); err != nil {
+	rule := "*.Example.com:8443"
+	if _, err = mgr.UpdateMCP(MCPUpdateInput{PublicURL: &rule}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.UpdateMCP(MCPUpdateInput{PermissionLevel: "L1"}); err != nil {
+	if _, err = mgr.UpdateMCP(MCPUpdateInput{PermissionLevel: "L1"}); err != nil {
 		t.Fatal(err)
 	}
 	mgr, err = NewManager(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := mgr.Get().MCP.AccessScope; got != MCPAccessRemote {
-		t.Fatalf("expected remote access scope to survive reload, got %q", got)
+	if mgr.GetMCP().PublicURL != "https://*.example.com:8443" {
+		t.Fatal("rule did not persist")
 	}
 	saved, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(saved, []byte(`"remote_url"`)) {
-		t.Fatal("expected obsolete client address to be omitted on save")
+		t.Fatal("obsolete client address persisted")
 	}
 }
-
 func TestUpdateTaskFieldsPreservesRunStatsAndRollsBack(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	mgr, err := NewManager(cfgPath)
@@ -608,10 +653,7 @@ func TestUpdateTaskFieldsPreservesRunStatsAndRollsBack(t *testing.T) {
 		t.Fatalf("UpdateTaskFields failed to preserve run stats or apply change: %+v", got)
 	}
 
-	if err := os.Chmod(cfgPath, 0444); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chmod(cfgPath, 0644) }()
+	testutil.BlockConfigSave(t, cfgPath)
 
 	if err := mgr.UpdateTaskFields("t_inc", func(task *TaskConfig) error {
 		task.TimeoutSeconds = 999
@@ -621,5 +663,25 @@ func TestUpdateTaskFieldsPreservesRunStatsAndRollsBack(t *testing.T) {
 	}
 	if got := mgr.Get().Tasks[0]; got.TimeoutSeconds != 90 {
 		t.Fatalf("expected memory rollback to TimeoutSeconds=90, got %d", got.TimeoutSeconds)
+	}
+}
+
+func TestNormalizeMCPPublicURL(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"", ""},
+		{"https://EXAMPLE.invalid:443/", "https://example.invalid"},
+		{"example.invalid:8443", "https://example.invalid:8443"},
+		{"*.EXAMPLE.invalid", "https://*.example.invalid"},
+		{"https://*.example.invalid:0443", "https://*.example.invalid"},
+		{"https://*.example.invalid:8443", "https://*.example.invalid:8443"},
+	} {
+		if got, err := NormalizeMCPPublicURL(tc.input); err != nil || got != tc.want {
+			t.Errorf("normalize %q = %q, %v; want %q", tc.input, got, err, tc.want)
+		}
+	}
+	for _, raw := range []string{"http://example.invalid", "http://localhost:80", "https://127.0.0.1", "https://[::1]", "localhost", "*.com", "*example.invalid", "x.*.invalid", "a..invalid", "-a.invalid", "a-.invalid", "a_b.invalid", "https://[example.invalid]", "example.invalid:", "example.invalid:65536", "example.invalid/mcp", "example.invalid?x=1", "example.invalid#", "https://u@example.invalid"} {
+		if _, err := NormalizeMCPPublicURL(raw); err == nil {
+			t.Errorf("accepted invalid rule %q", raw)
+		}
 	}
 }

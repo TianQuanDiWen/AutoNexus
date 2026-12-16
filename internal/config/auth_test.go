@@ -98,21 +98,21 @@ func TestUpdateAuthTokenHashesPrefixLikePassword(t *testing.T) {
 	}
 }
 
-func TestMCPTokenGenerateAndVerify(t *testing.T) {
-	plain, hash, err := GenerateMCPToken()
+func TestMCPPasswordGenerateAndVerify(t *testing.T) {
+	plain, hash, err := GenerateMCPPassword()
 	if err != nil {
-		t.Fatalf("GenerateMCPToken failed: %v", err)
+		t.Fatalf("GenerateMCPPassword failed: %v", err)
 	}
 	if len(plain) < 40 || hash == plain {
 		t.Fatalf("unexpected generated token/hash: plain=%q hash=%q", plain, hash)
 	}
-	if !VerifyMCPToken(hash, plain) {
-		t.Fatal("expected VerifyMCPToken to accept generated token")
+	if !VerifyMCPPassword(hash, plain) {
+		t.Fatal("expected VerifyMCPPassword to accept generated password")
 	}
-	if VerifyMCPToken(hash, plain+"x") || VerifyMCPToken("", plain) || VerifyMCPToken(hash, "") {
-		t.Fatal("expected VerifyMCPToken to reject invalid/empty token")
+	if VerifyMCPPassword(hash, plain+"x") || VerifyMCPPassword("", plain) || VerifyMCPPassword(hash, "") {
+		t.Fatal("expected VerifyMCPPassword to reject invalid/empty password")
 	}
-	if VerifyMCPToken("not-sha256", "not-sha256") {
-		t.Fatal("VerifyMCPToken must reject unhashed stored value")
+	if VerifyMCPPassword("not-sha256", "not-sha256") {
+		t.Fatal("VerifyMCPPassword must reject unhashed stored value")
 	}
 }

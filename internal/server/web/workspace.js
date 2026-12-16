@@ -779,16 +779,15 @@ function renderMCPConfig() {
   const data = latestMCPConfig;
   if (!data) return;
   document.getElementById('chkMCPEnabled').checked = !!data.enabled;
-  document.getElementById('selMCPAccessScope').value = data.access_scope || 'lan';
-  renderMCPAccessScope();
   document.getElementById('selMCPPermissionLevel').value = data.permission_level || 'L0';
   document.getElementById('inpMCPDeviceName').value = data.device_name || '';
+  document.getElementById('inpMCPPublicURL').value = data.public_url || '';
 
   const tokStatus = document.getElementById('mcpTokenStatus');
   if (tokStatus) {
     tokStatus.textContent = data.token_set
-      ? `已配置令牌 · 设备标识: ${data.effective_device || data.device_name || '本机'}`
-      : '尚未生成令牌（首次开启 MCP 时将自动生成）';
+      ? `已配置授权密码 · 设备标识: ${data.effective_device || data.device_name || '本机'}`
+      : '尚未生成授权密码（首次开启 MCP 时将自动生成）';
   }
   const btnRevoke = document.getElementById('btnRevokeMCPToken');
   if (btnRevoke) btnRevoke.disabled = !data.token_set;
@@ -806,16 +805,6 @@ function renderMCPConfig() {
     }
   }
   renderMCPDirs();
-}
-
-function renderMCPAccessScope() {
-  const scope = document.getElementById('selMCPAccessScope').value;
-  const descriptions = {
-    local: '仅允许本机程序访问',
-    lan: '允许局域网设备及路由器反向代理访问',
-    remote: '允许持有效令牌的客户端访问。请通过 HTTPS 反代或加密网络接入。',
-  };
-  document.getElementById('mcpAccessScopeHelp').textContent = descriptions[scope];
 }
 
 function renderMCPDirs() {
@@ -885,9 +874,9 @@ async function saveMCPConfig() {
   try {
     const payload = {
       enabled: !!document.getElementById('chkMCPEnabled').checked,
-      access_scope: document.getElementById('selMCPAccessScope').value,
       permission_level: document.getElementById('selMCPPermissionLevel').value || 'L0',
       device_name: (document.getElementById('inpMCPDeviceName').value || '').trim(),
+      public_url: (document.getElementById('inpMCPPublicURL').value || '').trim(),
       directories: mcpDirsDraft.map(d => ({ path: d.path, mode: d.mode === 'rw' ? 'rw' : 'ro' })),
     };
     const res = await requestAPI('/api/v1/mcp/config', {
@@ -899,7 +888,7 @@ async function saveMCPConfig() {
     if (res.generated_token) latestRevealedMCPToken = res.generated_token;
     mcpDirsDraft = Array.isArray(res.directories) ? res.directories.map(d => ({ path: d.path, mode: d.mode || 'ro' })) : [];
     renderMCPConfig();
-    notifyUser(res.generated_token ? 'MCP 已开启并生成访问令牌' : 'MCP 配置已保存');
+    notifyUser(res.generated_token ? 'MCP 已开启并生成授权密码' : 'MCP 配置已保存');
   } catch (error) {
     notifyUser(error.message || '保存 MCP 配置失败', true);
   } finally {
@@ -909,27 +898,27 @@ async function saveMCPConfig() {
 
 async function rotateMCPToken() {
   if (latestMCPConfig && latestMCPConfig.token_set) {
-    if (!(await confirmAction('轮换 MCP 令牌后，旧令牌会立即失效，确定继续？'))) return;
+    if (!(await confirmAction('重置 MCP 授权密码将立即撤销所有现有授权，客户端须重新授权，确定继续？'))) return;
   }
   try {
     const res = await requestAPI('/api/v1/mcp/token/rotate', { method: 'POST' });
     latestMCPConfig = res;
     latestRevealedMCPToken = res.generated_token || '';
     renderMCPConfig();
-    notifyUser('已生成新的 MCP 访问令牌');
+    notifyUser('已生成新的 MCP 授权密码');
   } catch (error) {
-    notifyUser(error.message || '生成令牌失败', true);
+    notifyUser(error.message || '生成授权密码失败', true);
   }
 }
 
 async function revokeMCPToken() {
-  if (!(await confirmAction('吊销令牌会立即关闭 MCP 服务，确定吊销？'))) return;
+  if (!(await confirmAction('撤销授权密码会使全部授权失效并关闭 MCP 服务，确定继续？'))) return;
   try {
     const res = await requestAPI('/api/v1/mcp/token/revoke', { method: 'POST' });
     latestMCPConfig = res;
     latestRevealedMCPToken = '';
     renderMCPConfig();
-    notifyUser('已吊销 MCP 令牌并关闭 MCP 服务');
+    notifyUser('已撤销 MCP 授权并关闭服务');
   } catch (error) {
     notifyUser(error.message || '吊销失败', true);
   }
@@ -940,11 +929,11 @@ async function copyMCPToken() {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(latestRevealedMCPToken);
-      notifyUser('已复制 MCP 令牌');
+      notifyUser('已复制 MCP 授权密码');
       return;
     }
   } catch (e) {}
-  notifyUser('无法自动复制，请手动复制显示的令牌', true);
+  notifyUser('无法自动复制，请手动复制显示的授权密码', true);
 }
 
 async function loadMCPAudit() {

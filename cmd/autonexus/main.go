@@ -88,14 +88,17 @@ func run() error {
 		if flag.NFlag() == 0 {
 			releaseInstance()
 			port, attempted, err := desktop.StartRegisteredLogon()
+			if port > 0 {
+				if err != nil {
+					fmt.Printf("登录任务返回异常，继续确认服务就绪: %v\n", err)
+				}
+				return restoreScheduledStartup(port)
+			}
 			if err != nil {
 				if attempted {
 					return startupNotice("登录任务已请求启动，结果未确认："+err.Error(), *noUI)
 				}
 				desktop.ShowStartupError("AutoNexus 登录任务查询失败", "无法查询适用的登录任务，将继续正常启动："+err.Error())
-			}
-			if port > 0 {
-				return restoreScheduledStartup(port)
 			}
 			releaseInstance, err = acquireInstance(false)
 			if err != nil {
@@ -212,7 +215,7 @@ func run() error {
 	eng := engine.NewEngine(cfgMgr, executor.NewRunner(broadcaster), broadcaster)
 	srv := server.NewServer(cfgMgr, eng, broadcaster, port)
 	srv.SetElevated(runtime.GOOS == "windows" && admin)
-	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger(filepath.Join(logDir, "mcp-audit.jsonl"))))
+	srv.SetMCPService(mcpserver.NewService(cfgMgr, eng, broadcaster, mcpserver.NewAuditLogger(filepath.Join(logDir, "mcp-audit.jsonl")), port))
 	if !*noUI {
 		srv.SetLogonStartup(func(enabled *bool) (map[string]string, bool) {
 			return desktop.UpdateLogon(*cfgPath, *portFlag, enabled, func(register func() error) error {

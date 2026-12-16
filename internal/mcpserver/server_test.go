@@ -22,9 +22,14 @@ import (
 	"autonexus/internal/config"
 	"autonexus/internal/engine"
 	"autonexus/internal/executor"
+	"autonexus/internal/testutil"
 )
 
 func setupTestMCPService(t *testing.T, level string, dirMode string) (*Service, *config.Manager, string, string) {
+	return setupTestMCPOrigin(t, level, dirMode, "")
+}
+
+func setupTestMCPOrigin(t *testing.T, level, dirMode, issuer string) (*Service, *config.Manager, string, string) {
 	t.Helper()
 	base := t.TempDir()
 	workDir := filepath.Join(base, "work")
@@ -39,6 +44,7 @@ func setupTestMCPService(t *testing.T, level string, dirMode string) (*Service, 
 	token, err := cfgMgr.UpdateMCP(config.MCPUpdateInput{
 		Enabled:         true,
 		DeviceName:      "test-device",
+		PublicURL:       &issuer,
 		PermissionLevel: level,
 		Directories:     []config.MCPDirPolicy{{Path: workDir, Mode: dirMode}},
 	})
@@ -51,8 +57,12 @@ func setupTestMCPService(t *testing.T, level string, dirMode string) (*Service, 
 	eng := engine.NewEngine(cfgMgr, r, b)
 	t.Cleanup(eng.Close)
 	audit := NewAuditLogger(filepath.Join(base, "logs", "mcp-audit.jsonl"))
-	svc := NewService(cfgMgr, eng, b, audit)
-	return svc, cfgMgr, token, workDir
+	svc := NewService(cfgMgr, eng, b, audit, cfgMgr.Get().Port)
+	if issuer == "" {
+		issuer = svc.localIssuer
+	}
+	_, tokens := testutil.Authorize(t, svc.Handler(), issuer, token)
+	return svc, cfgMgr, tokens.Access, workDir
 }
 
 func callMCPRPC(t *testing.T, handler http.Handler, remoteAddr, hostHeader, token, method string, params any) (*httptest.ResponseRecorder, map[string]any) {
@@ -63,7 +73,11 @@ func callMCPRPC(t *testing.T, handler http.Handler, remoteAddr, hostHeader, toke
 		"method":  method,
 		"params":  params,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload))
+	scheme := "https"
+	if IsLoopbackHost(hostHeader) {
+		scheme = "http"
+	}
+	req := httptest.NewRequest(http.MethodPost, scheme+"://"+hostHeader+"/mcp", bytes.NewReader(payload))
 	req.RemoteAddr = remoteAddr
 	req.Host = hostHeader
 	req.Header.Set("Content-Type", "application/json")
@@ -119,13 +133,7 @@ func requireToolStructuredContent(t *testing.T, rec *httptest.ResponseRecorder, 
 
 func TestMCPAuthLoopbackOnlyAndToolVisibility(t *testing.T) {
 	svc, cfgMgr, token, _ := setupTestMCPService(t, "L0", "rw")
-	if _, err := cfgMgr.UpdateMCP(config.MCPUpdateInput{
-		Enabled:     true,
-		AccessScope: config.MCPAccessLocal,
-		Directories: cfgMgr.Get().MCP.Directories,
-	}); err != nil {
-		t.Fatal(err)
-	}
+
 	if err := cfgMgr.UpdateAuthToken("console-pass-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -191,45 +199,22 @@ func TestMCPAuthLoopbackOnlyAndToolVisibility(t *testing.T) {
 	}
 }
 
-func TestMCPHostInfoLocalOnly(t *testing.T) {
-	svc, cfgMgr, token, _ := setupTestMCPService(t, "L0", "ro")
-	for _, tc := range []struct {
-		scope, peer, host string
-		wantLocalOnly     bool
-	}{
-		{config.MCPAccessLocal, "127.0.0.1:50000", "127.0.0.1:18080", true},
-		{config.MCPAccessLAN, "192.168.3.20:50000", "192.168.3.9:18080", false},
-		{config.MCPAccessRemote, "203.0.113.10:50000", "mcp.example.com", false},
-	} {
-		t.Run(tc.scope, func(t *testing.T) {
-			if _, err := cfgMgr.UpdateMCP(config.MCPUpdateInput{Enabled: true, AccessScope: tc.scope}); err != nil {
-				t.Fatal(err)
-			}
-			rec, resp := callMCPRPC(t, svc.Handler(), tc.peer, tc.host, token, "tools/call", map[string]any{
-				"name": "host_info", "arguments": map[string]any{},
-			})
-			info := requireToolStructuredContent(t, rec, resp, "host_info")
-			if got := info["local_only"]; got != tc.wantLocalOnly {
-				t.Fatalf("local_only = %v, want %t", got, tc.wantLocalOnly)
-			}
-		})
-	}
-}
-
 func TestMCPAccessThroughTLSProxy(t *testing.T) {
-	svc, cfgMgr, token, _ := setupTestMCPService(t, "L0", "ro")
+	const host = "mcp.example.com:8443"
+	const rpcBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	svc, _, access, _ := setupTestMCPOrigin(t, "L0", "ro", "https://"+host)
 	backend := httptest.NewServer(svc.Handler())
 	defer backend.Close()
 	upstream, err := url.Parse(backend.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := httptest.NewTLSServer(httputil.NewSingleHostReverseProxy(upstream))
+	reverse := httputil.NewSingleHostReverseProxy(upstream)
+	director := reverse.Director
+	reverse.Director = func(r *http.Request) { director(r); r.Header.Set("X-Forwarded-Proto", "https") }
+	proxy := httptest.NewTLSServer(reverse)
 	defer proxy.Close()
-	const publicHost = "mcp.example.com"
-	const rpcBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
-
-	callProxy := func(host, origin, bearer string, want int) {
+	call := func(host, origin, bearer string, want int) {
 		t.Helper()
 		req, err := http.NewRequest(http.MethodPost, proxy.URL+"/mcp", strings.NewReader(rpcBody))
 		if err != nil {
@@ -244,37 +229,20 @@ func TestMCPAccessThroughTLSProxy(t *testing.T) {
 		if bearer != "" {
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		}
-		resp, err := proxy.Client().Do(req)
+		res, err := proxy.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != want {
-			t.Errorf("proxy request to %s with origin %q: got HTTP %d, want %d", host, origin, resp.StatusCode, want)
+		defer res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("proxy HTTP %d want %d for %s origin %q", res.StatusCode, want, host, origin)
 		}
 	}
-	callProxy(publicHost, "", token, http.StatusForbidden)
-	callProxy("192.168.3.9:18080", "", token, http.StatusOK)
-	if _, err := cfgMgr.UpdateMCP(config.MCPUpdateInput{
-		Enabled:     true,
-		AccessScope: config.MCPAccessRemote,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	callProxy(publicHost, "https://"+publicHost, token, http.StatusOK)
-	callProxy(publicHost+":443", "https://"+publicHost, token, http.StatusOK)
-	callProxy(publicHost, "", "", http.StatusUnauthorized)
-	callProxy(publicHost, "https://cross-origin.example", token, http.StatusForbidden)
-	callProxy("another.example.com", "", token, http.StatusOK)
-
-	rec, _ := callMCPRPC(t, svc.Handler(), "203.0.113.10:50000", publicHost, token, "tools/list", map[string]any{})
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected valid token from a public peer to be accepted in remote mode, got %d: %s", rec.Code, rec.Body)
-	}
-	rec, _ = callMCPRPC(t, svc.Handler(), "203.0.113.10:50000", publicHost, "wrong", "tools/list", map[string]any{})
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("expected invalid token from a public peer to be rejected, got %d: %s", rec.Code, rec.Body)
-	}
+	call(host, "https://"+host, access, 200)
+	call(host, "", "", 401)
+	call(host, "https://cross-origin.example", access, 403)
+	call(host, "http://"+host, access, 403)
+	call("another.example.com", "", access, 403)
 }
 
 func TestMCPHelperSleep(t *testing.T) {

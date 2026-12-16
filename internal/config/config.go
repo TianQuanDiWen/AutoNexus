@@ -56,19 +56,15 @@ type MCPDirPolicy struct {
 	Mode string `json:"mode"` // "ro" / "rw"
 }
 
-const (
-	MCPAccessLocal  = "local"
-	MCPAccessLAN    = "lan"
-	MCPAccessRemote = "remote"
-)
-
 // MCPConfig 标准化 MCP Server 接入、权限分级与授权范围配置。
 type MCPConfig struct {
 	Enabled         bool           `json:"enabled"`
-	AccessScope     string         `json:"access_scope"`
 	DeviceName      string         `json:"device_name"`
 	PermissionLevel string         `json:"permission_level"` // "L0" / "L1" / "L2" / "L3"
 	TokenHash       string         `json:"token_hash,omitempty"`
+	PublicURL       string         `json:"public_url,omitempty"`
+	OAuthKey        string         `json:"oauth_signing_key,omitempty"`
+	OAuthSessions   []OAuthSession `json:"oauth_sessions,omitempty"`
 	Directories     []MCPDirPolicy `json:"directories"`
 	AllowedTaskIDs  []string       `json:"allowed_task_ids"` // L2 允许触发/调参的已有任务 ID 列表
 }
@@ -100,7 +96,6 @@ func DefaultConfig() *Config {
 		ScheduleTime:    "04:05",
 		MCP: MCPConfig{
 			Enabled:         false,
-			AccessScope:     MCPAccessLAN,
 			PermissionLevel: "L0",
 			Directories:     []MCPDirPolicy{},
 			AllowedTaskIDs:  []string{},
@@ -181,11 +176,9 @@ func (m *Manager) loadOrCreate() error {
 	if cfg.MCP.PermissionLevel == "" {
 		cfg.MCP.PermissionLevel = "L0"
 	}
-	scope, err := normalizeMCPAccessScope(cfg.MCP.AccessScope)
-	if err != nil {
+	if cfg.MCP.PublicURL, err = NormalizeMCPPublicURL(cfg.MCP.PublicURL); err != nil {
 		return err
 	}
-	cfg.MCP.AccessScope = scope
 	if cfg.MCP.Directories == nil {
 		cfg.MCP.Directories = []MCPDirPolicy{}
 	}
@@ -265,13 +258,14 @@ func cloneMCPConfig(src MCPConfig) MCPConfig {
 	out := src
 	out.Directories = append([]MCPDirPolicy{}, src.Directories...)
 	out.AllowedTaskIDs = append([]string{}, src.AllowedTaskIDs...)
+	out.OAuthSessions = slices.Clone(src.OAuthSessions)
 	return out
 }
 
 // MCPUpdateInput 控制台更新 MCP 配置时的入参（不含 TokenHash）。
 type MCPUpdateInput struct {
+	PublicURL       *string        `json:"public_url,omitempty"`
 	Enabled         bool           `json:"enabled"`
-	AccessScope     string         `json:"access_scope"`
 	DeviceName      string         `json:"device_name"`
 	PermissionLevel string         `json:"permission_level"`
 	Directories     []MCPDirPolicy `json:"directories"`
@@ -288,23 +282,7 @@ func ValidMCPPermissionLevel(level string) bool {
 	}
 }
 
-func normalizeMCPAccessScope(scope string) (string, error) {
-	scope = strings.ToLower(strings.TrimSpace(scope))
-	switch scope {
-	case "":
-		return MCPAccessLAN, nil
-	case MCPAccessLocal, MCPAccessLAN, MCPAccessRemote:
-		return scope, nil
-	default:
-		return "", fmt.Errorf("无效的 MCP 访问范围 %q", scope)
-	}
-}
-
 func normalizeMCPConfigInput(in MCPUpdateInput) (MCPConfig, error) {
-	scope, err := normalizeMCPAccessScope(in.AccessScope)
-	if err != nil {
-		return MCPConfig{}, err
-	}
 	level := strings.ToUpper(strings.TrimSpace(in.PermissionLevel))
 	if level == "" {
 		level = "L0"
@@ -366,7 +344,6 @@ func normalizeMCPConfigInput(in MCPUpdateInput) (MCPConfig, error) {
 
 	return MCPConfig{
 		Enabled:         in.Enabled,
-		AccessScope:     scope,
 		DeviceName:      strings.TrimSpace(in.DeviceName),
 		PermissionLevel: level,
 		Directories:     dirs,
@@ -385,14 +362,12 @@ func isWithinDirPath(root, target string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// UpdateMCP 更新 MCP 接入与权限配置；若开启且尚未生成过令牌，将自动生成并一次性返回明文令牌。
+// UpdateMCP 更新 MCP 接入与权限配置；若开启且尚未设置授权密码，将自动生成并一次性返回明文密码。
 func (m *Manager) UpdateMCP(in MCPUpdateInput) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	previous := cloneMCPConfig(m.cfg.MCP)
-	if in.AccessScope == "" {
-		in.AccessScope = previous.AccessScope
-	}
+
 	if in.AllowedTaskIDs == nil {
 		in.AllowedTaskIDs = previous.AllowedTaskIDs
 	}
@@ -403,12 +378,24 @@ func (m *Manager) UpdateMCP(in MCPUpdateInput) (string, error) {
 
 	var generated string
 	next.TokenHash = previous.TokenHash
+	next.PublicURL = previous.PublicURL
+	next.OAuthKey, next.OAuthSessions = previous.OAuthKey, previous.OAuthSessions
+	if in.PublicURL != nil {
+		next.PublicURL, err = NormalizeMCPPublicURL(*in.PublicURL)
+		if err != nil {
+			return "", err
+		}
+		if next.PublicURL != previous.PublicURL {
+			next.OAuthKey, next.OAuthSessions = newOAuthKey(), nil
+		}
+	}
 	if next.Enabled && next.TokenHash == "" {
-		plain, hash, genErr := GenerateMCPToken()
+		plain, hash, genErr := GenerateMCPPassword()
 		if genErr != nil {
 			return "", genErr
 		}
 		next.TokenHash = hash
+		next.OAuthKey, next.OAuthSessions = newOAuthKey(), nil
 		generated = plain
 	}
 
@@ -420,31 +407,33 @@ func (m *Manager) UpdateMCP(in MCPUpdateInput) (string, error) {
 	return generated, nil
 }
 
-// RotateMCPToken 生成并落盘新的 MCP 接入令牌，旧令牌立即失效。
-func (m *Manager) RotateMCPToken() (string, error) {
-	plain, hash, err := GenerateMCPToken()
+// RotateMCPPassword 生成并落盘新的 MCP 授权密码，撤销旧授权。
+func (m *Manager) RotateMCPPassword() (string, error) {
+	plain, hash, err := GenerateMCPPassword()
 	if err != nil {
 		return "", err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	previous := m.cfg.MCP.TokenHash
+	previous := cloneMCPConfig(m.cfg.MCP)
 	m.cfg.MCP.TokenHash = hash
+	m.cfg.MCP.OAuthKey, m.cfg.MCP.OAuthSessions = newOAuthKey(), nil
 	if err := m.saveLocked(); err != nil {
-		m.cfg.MCP.TokenHash = previous
+		m.cfg.MCP = previous
 		return "", err
 	}
 	return plain, nil
 }
 
-// RevokeMCPToken 吊销当前 MCP 令牌并关闭 MCP 入口。
-func (m *Manager) RevokeMCPToken() error {
+// RevokeMCPPassword 撤销 MCP 授权密码及现有授权，并关闭 MCP 入口。
+func (m *Manager) RevokeMCPPassword() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	previous := cloneMCPConfig(m.cfg.MCP)
 	m.cfg.MCP.TokenHash = ""
+	m.cfg.MCP.OAuthKey, m.cfg.MCP.OAuthSessions = newOAuthKey(), nil
 	m.cfg.MCP.Enabled = false
 	if err := m.saveLocked(); err != nil {
 		m.cfg.MCP = previous
@@ -899,7 +888,37 @@ func (m *Manager) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.filePath, data, 0644)
+	return replaceConfigFile(m.filePath, data)
+}
+
+// 统一原子替换，避免刷新成功后普通配置写入又恢复旧代次。
+// 固定暂存路径与配置文件一起受 MCP 文件策略保护。
+func replaceConfigFile(path string, data []byte) error {
+	tmp := path + ".oauth-new"
+	// 上次未完成的暂存内容从不作为有效配置读取。
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := createConfigTemp(tmp)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = replaceConfigPath(tmp, path); err != nil {
+		return fmt.Errorf("保存配置: %w", err)
+	}
+	return nil
 }
 
 // ParseHourMinute 解析 "HH:MM" 格式，若不符合格式返回默认时分
